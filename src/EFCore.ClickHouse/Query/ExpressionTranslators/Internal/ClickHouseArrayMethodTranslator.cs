@@ -208,14 +208,88 @@ public class ClickHouseArrayMethodTranslator : IMethodCallTranslator, IMemberTra
     public SqlExpression TranslateReverse(SqlExpression source)
         => UnaryArrayProducing("arrayReverse", source);
 
+    /// <summary>
+    /// <c>arrayDistinct(arr)</c>. ClickHouse <c>arrayDistinct</c> removes NULL elements, but .NET
+    /// <c>Distinct</c> keeps one null at the position of its first occurrence. When the element store
+    /// type is <c>Nullable(T)</c> or <c>LowCardinality(Nullable(T))</c>, each element goes into a tuple
+    /// with one item. A tuple is never NULL, so <c>arrayDistinct</c> keeps it:
+    /// <c>arrayMap(x -> tupleElement(x, 1), arrayDistinct(arrayMap(x -> tuple(x), arr)))</c>.
+    /// </summary>
     public SqlExpression TranslateDistinct(SqlExpression source)
-        => UnaryArrayProducing("arrayDistinct", source);
+    {
+        var arrayTypeMapping = (ClickHouseArrayTypeMapping)source.TypeMapping!;
+        var elementMapping = arrayTypeMapping.ElementMapping;
+        if (!ClickHouseTypeMappingSource.IsNullableStoreType(elementMapping.StoreType))
+            return UnaryArrayProducing("arrayDistinct", source);
 
-    public SqlExpression TranslateSort(SqlExpression source, ClickHouseArrayLambdaExpression? keyLambda)
-        => SortFunction("arraySort", source, keyLambda);
+        var tupleMapping = new ClickHouseTupleTypeMapping([elementMapping]);
+        var tupleArrayMapping = new ClickHouseArrayTypeMapping(tupleMapping);
 
+        var element = new ClickHouseArrayLambdaReferenceExpression("x", elementMapping.ClrType, elementMapping, isNullable: true);
+        var toTuple = new ClickHouseArrayLambdaExpression(element, Tuple([element], tupleMapping));
+        var tuples = ArrayMap(toTuple, source, tupleArrayMapping.ClrType, tupleArrayMapping);
+
+        var tuple = new ClickHouseArrayLambdaReferenceExpression("x", tupleMapping.ClrType, tupleMapping);
+        var tupleItem = _sqlExpressionFactory.Function(
+            "tupleElement",
+            [tuple, _sqlExpressionFactory.Constant(1)],
+            nullable: true,
+            argumentsPropagateNullability: [false, false],
+            elementMapping.ClrType,
+            elementMapping);
+        var fromTuple = new ClickHouseArrayLambdaExpression(tuple, tupleItem);
+
+        return ArrayMap(fromTuple, UnaryArrayProducing("arrayDistinct", tuples), source.Type, arrayTypeMapping);
+    }
+
+    /// <summary>
+    /// <c>arraySort(arr)</c> or <c>arraySort(key, arr)</c>. ClickHouse <c>arraySort</c> puts a NULL key
+    /// last, but .NET <c>OrderBy</c> puts a null key first. When <paramref name="keyCanBeNull"/> is
+    /// <see langword="true"/>, the key <c>k</c> becomes <c>tuple(k IS NOT NULL, k)</c>, so that a NULL key
+    /// sorts first. <paramref name="keyLambda"/> must not be <see langword="null"/> in this case.
+    /// </summary>
+    public SqlExpression TranslateSort(SqlExpression source, ClickHouseArrayLambdaExpression? keyLambda, bool keyCanBeNull = false)
+    {
+        if (keyCanBeNull)
+        {
+            ArgumentNullException.ThrowIfNull(keyLambda);
+            var key = keyLambda.Body;
+            var keyIsNotNull = _sqlExpressionFactory.IsNotNull(key);
+            var tupleMapping = new ClickHouseTupleTypeMapping([keyIsNotNull.TypeMapping!, key.TypeMapping!]);
+            keyLambda = keyLambda.Update(keyLambda.Parameter, Tuple([keyIsNotNull, key], tupleMapping));
+        }
+
+        return SortFunction("arraySort", source, keyLambda);
+    }
+
+    /// <summary>
+    /// <c>arrayReverseSort(arr)</c> or <c>arrayReverseSort(key, arr)</c>. ClickHouse
+    /// <c>arrayReverseSort</c> puts a NULL key last, as .NET <c>OrderByDescending</c> does.
+    /// </summary>
     public SqlExpression TranslateReverseSort(SqlExpression source, ClickHouseArrayLambdaExpression? keyLambda)
         => SortFunction("arrayReverseSort", source, keyLambda);
+
+    private SqlExpression Tuple(SqlExpression[] items, ClickHouseTupleTypeMapping tupleMapping)
+        => _sqlExpressionFactory.Function(
+            "tuple",
+            items,
+            nullable: false,
+            argumentsPropagateNullability: items.Select(_ => false),
+            tupleMapping.ClrType,
+            tupleMapping);
+
+    private SqlExpression ArrayMap(
+        ClickHouseArrayLambdaExpression lambda,
+        SqlExpression source,
+        Type resultType,
+        ClickHouseArrayTypeMapping resultMapping)
+        => _sqlExpressionFactory.Function(
+            "arrayMap",
+            [lambda, source],
+            nullable: false,
+            argumentsPropagateNullability: [false, false],
+            resultType,
+            resultMapping);
 
     private SqlExpression UnaryArrayProducing(string functionName, SqlExpression source)
     {

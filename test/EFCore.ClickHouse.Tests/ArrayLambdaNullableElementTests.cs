@@ -13,6 +13,8 @@ public class ArrayLambdaNullsEntity
     public int[] Ints { get; set; } = [];
     public int?[] NInts { get; set; } = [];
     public List<int?> NIntList { get; set; } = [];
+    public int?[] DupNInts { get; set; } = [];
+    public int[][] Matrix { get; set; } = [];
 }
 
 public class ArrayLambdaNullsDbContext : DbContext
@@ -39,6 +41,8 @@ public class ArrayLambdaNullsDbContext : DbContext
             entity.Property(e => e.Ints).HasColumnName("ints").HasColumnType("Array(Int32)");
             entity.Property(e => e.NInts).HasColumnName("nints").HasColumnType("Array(Nullable(Int32))");
             entity.Property(e => e.NIntList).HasColumnName("nint_list").HasColumnType("Array(Nullable(Int32))");
+            entity.Property(e => e.DupNInts).HasColumnName("dup_nints").HasColumnType("Array(Nullable(Int32))");
+            entity.Property(e => e.Matrix).HasColumnName("matrix").HasColumnType("Array(Array(Int32))");
         });
     }
 }
@@ -63,20 +67,23 @@ public class ArrayLambdaNullsFixture : IAsyncLifetime
                 lc_ntags Array(LowCardinality(Nullable(String))),
                 ints Array(Int32),
                 nints Array(Nullable(Int32)),
-                nint_list Array(Nullable(Int32))
+                nint_list Array(Nullable(Int32)),
+                dup_nints Array(Nullable(Int32)),
+                matrix Array(Array(Int32))
             ) ENGINE = MergeTree()
             ORDER BY id
             """;
         await command.ExecuteNonQueryAsync();
 
-        // Row 1 and row 4 have NULL elements. Row 3 has empty arrays.
+        // Row 1 and row 4 have NULL elements. Row 3 has empty arrays. dup_nints has duplicate values and
+        // duplicate NULLs, so that the tests can check the order of Distinct and OrderBy.
         command.CommandText = """
             INSERT INTO array_lambda_nulls VALUES
-            (1, ['a', 'b'], ['a', NULL], ['a', NULL], [1, 2], [1, NULL], [1, NULL]),
-            (2, ['zzz'],    ['zzz'],     ['zzz'],     [2],    [2],       [2]),
-            (3, [],         [],          [],          [],     [],        []),
-            (4, ['b'],      [NULL],      [NULL],      [3],    [NULL],    [NULL]),
-            (5, ['b', 'c'], ['b', 'c'],  ['b', 'c'],  [1, 3], [1, 3],    [1, 3])
+            (1, ['a', 'b'], ['a', NULL], ['a', NULL], [1, 2], [1, NULL], [1, NULL], [NULL, 3, 1, NULL, 3, 2], [[1], [2, 3]]),
+            (2, ['zzz'],    ['zzz'],     ['zzz'],     [2],    [2],       [2],       [2, 2],                   [[4]]),
+            (3, [],         [],          [],          [],     [],        [],        [],                       []),
+            (4, ['b'],      [NULL],      [NULL],      [3],    [NULL],    [NULL],    [NULL, NULL],             [[]]),
+            (5, ['b', 'c'], ['b', 'c'],  ['b', 'c'],  [1, 3], [1, 3],    [1, 3],    [3, 1, 3, NULL, 1],       [[5, 6], [5, 6]])
             """;
         await command.ExecuteNonQueryAsync();
     }
@@ -86,9 +93,9 @@ public class ArrayLambdaNullsFixture : IAsyncLifetime
 
 /// <summary>
 /// The lambda parameter of an array lambda (<c>arrayExists</c>, <c>arrayCount</c>, <c>arrayMap</c>,
-/// <c>arraySort</c>) over an <c>Array(Nullable(T))</c> column can be NULL. Each test runs the same
-/// predicate on the server and with LINQ to Objects on the materialized rows, and the two results
-/// must be the same.
+/// <c>arraySort</c>) over an <c>Array(Nullable(T))</c> column can be NULL, and <c>Distinct()</c> and
+/// <c>OrderBy</c> must handle a NULL element as .NET does. Each test runs the same expression on the
+/// server and with LINQ to Objects on the materialized rows, and the two results must be the same.
 /// </summary>
 public class ArrayLambdaNullableElementTests : IClassFixture<ArrayLambdaNullsFixture>
 {
@@ -328,6 +335,199 @@ public class ArrayLambdaNullableElementTests : IClassFixture<ArrayLambdaNullsFix
         Assert.Equal(expected, actual);
     }
 
+    [Fact]
+    public async Task OrderBy_Identity_PutsNullFirst()
+    {
+        // ClickHouse arraySort puts NULL last. .NET OrderBy puts null first.
+        var sql = await AssertSameValuesAsDotNet(e => e.NInts.OrderBy(n => n).FirstOrDefault(), [null, 2, null, null, 1]);
+
+        Assert.Contains("arraySort(p -> tuple(p IS NOT NULL, p), `a`.`nints`)", sql);
+    }
+
+    [Fact]
+    public async Task OrderBy_Identity_String_PutsNullFirst()
+    {
+        var sql = await AssertSameValuesAsDotNet(e => e.NTags.OrderBy(t => t).FirstOrDefault(), [null, "zzz", null, null, "b"]);
+
+        Assert.Contains("arraySort(p -> tuple(p IS NOT NULL, p), `a`.`ntags`)", sql);
+    }
+
+    [Fact]
+    public async Task OrderBy_Identity_LowCardinalityNullable_PutsNullFirst()
+    {
+        var sql = await AssertSameValuesAsDotNet(e => e.LcNTags.OrderBy(t => t).FirstOrDefault(), [null, "zzz", null, null, "b"]);
+
+        Assert.Contains("arraySort(p -> tuple(p IS NOT NULL, p), `a`.`lc_ntags`)", sql);
+    }
+
+    [Fact]
+    public async Task OrderBy_Identity_ListOfNullableValueType_PutsNullFirst()
+    {
+        var sql = await AssertSameValuesAsDotNet(e => e.NIntList.OrderBy(n => n).FirstOrDefault(), [null, 2, null, null, 1]);
+
+        Assert.Contains("arraySort(p -> tuple(p IS NOT NULL, p), `a`.`nint_list`)", sql);
+    }
+
+    [Fact]
+    public async Task OrderBy_NullableKey_PutsNullKeyFirst()
+    {
+        var sql = await AssertSameValuesAsDotNet(e => e.NInts.OrderBy(n => n * 1).FirstOrDefault(), [null, 2, null, null, 1]);
+
+        // EF Core writes (p * 1) IS NOT NULL as p IS NOT NULL.
+        Assert.Contains("arraySort(p -> tuple(p IS NOT NULL, p * 1), `a`.`nints`)", sql);
+    }
+
+    [Fact]
+    public async Task OrderBy_NullableKey_NonNullableElements_PutsNullKeyFirst()
+    {
+        // The key type is int?, so the key can be NULL also when the element cannot. Row 1 [1, 2] has the
+        // keys [null, 2], so 1 comes first.
+        var sql = await AssertSameValuesAsDotNet(
+            e => e.Ints.OrderBy(n => n > 1 ? (int?)n : null).FirstOrDefault(),
+            [1, 2, 0, 3, 1]);
+
+        Assert.Contains("arraySort(p -> tuple(CASE", sql);
+        Assert.Contains(" IS NOT NULL, CASE", sql);
+    }
+
+    [Theory]
+    [InlineData(0, new int[] { -1, 2, -1, -1, -1 })]
+    [InlineData(1, new int[] { -1, 2, -1, -1, 1 })]
+    [InlineData(2, new int[] { 1, -1, -1, -1, 1 })]
+    [InlineData(5, new int[] { 3, -1, -1, -1, -1 })]
+    public async Task OrderBy_Identity_SortsAllNullsFirst(int index, int[] expected)
+    {
+        // Sorted: row 1 [NULL, NULL, 1, 2, 3, 3], row 2 [2, 2], row 4 [NULL, NULL], row 5 [NULL, 1, 1, 3, 3].
+        // -1 is null in the expected values.
+        var sql = await AssertSameValuesAsDotNet(
+            e => e.DupNInts.OrderBy(n => n).ElementAtOrDefault(index),
+            NullForMinusOne(expected));
+
+        Assert.Contains("arraySort(p -> tuple(p IS NOT NULL, p), `a`.`dup_nints`)", sql);
+    }
+
+    [Fact]
+    public async Task OrderByDescending_Identity_PutsNullLast()
+    {
+        // ClickHouse arrayReverseSort puts NULL last, as .NET OrderByDescending does, so the SQL has no key.
+        var sql = await AssertSameValuesAsDotNet(e => e.DupNInts.OrderByDescending(n => n).LastOrDefault(), [null, 2, null, null, null]);
+
+        Assert.Contains("arrayReverseSort(`a`.`dup_nints`)", sql);
+    }
+
+    [Fact]
+    public async Task OrderByDescending_NullableKey_PutsNullKeyLast()
+    {
+        var sql = await AssertSameValuesAsDotNet(e => e.DupNInts.OrderByDescending(n => n * 1).LastOrDefault(), [null, 2, null, null, null]);
+
+        Assert.Contains("arrayReverseSort(p -> p * 1, `a`.`dup_nints`)", sql);
+    }
+
+    [Fact]
+    public async Task OrderBy_NonNullableElements_HasNoNullKey()
+    {
+        var sql = await AssertSameValuesAsDotNet(e => e.Ints.OrderBy(n => n).FirstOrDefault(), [1, 2, 0, 3, 1]);
+        Assert.Contains("arraySort(`a`.`ints`)", sql);
+
+        // An empty Array(String) gives '' on the server and null in .NET, so this test uses a predicate.
+        sql = await AssertSameRowsAsDotNet(e => e.Tags.OrderBy(t => t.ToUpper()).FirstOrDefault() == "b", [4, 5]);
+        Assert.Contains("arraySort(p -> upperUTF8(p), `a`.`tags`)", sql);
+        Assert.DoesNotContain("tuple(", sql);
+    }
+
+    // ─── Distinct() → arrayDistinct(arr) ────────────────────────────
+
+    [Fact]
+    public async Task Distinct_Count_KeepsOneNullElement()
+    {
+        // ClickHouse arrayDistinct removes NULL elements. .NET Distinct keeps one null.
+        var sql = await AssertSameValuesAsDotNet(e => e.NTags.Distinct().Count(), [2, 1, 0, 1, 2]);
+
+        Assert.Contains(
+            "length(arrayMap(x -> tupleElement(x, 1), arrayDistinct(arrayMap(x -> tuple(x), `a`.`ntags`))))",
+            sql);
+    }
+
+    [Fact]
+    public async Task Distinct_CountNull_CountsOneNull()
+    {
+        var sql = await AssertSameValuesAsDotNet(e => e.DupNInts.Distinct().Count(n => n == null), [1, 0, 0, 1, 1]);
+
+        Assert.Contains(
+            "arrayCount(e -> e IS NULL, arrayMap(x -> tupleElement(x, 1), arrayDistinct(arrayMap(x -> tuple(x), `a`.`dup_nints`))))",
+            sql);
+    }
+
+    [Fact]
+    public async Task Distinct_LowCardinalityNullable_KeepsOneNullElement()
+    {
+        var sql = await AssertSameValuesAsDotNet(e => e.LcNTags.Distinct().Count(t => t == null), [1, 0, 0, 1, 0]);
+
+        Assert.Contains("arrayDistinct(arrayMap(x -> tuple(x), `a`.`lc_ntags`))", sql);
+    }
+
+    [Fact]
+    public async Task Distinct_ListOfNullableValueType_KeepsOneNullElement()
+    {
+        var sql = await AssertSameValuesAsDotNet(e => e.NIntList.Distinct().Count(), [2, 1, 0, 1, 2]);
+
+        Assert.Contains("arrayDistinct(arrayMap(x -> tuple(x), `a`.`nint_list`))", sql);
+    }
+
+    [Theory]
+    [InlineData(0, new int[] { -1, 2, -1, -1, 3 })]
+    [InlineData(1, new int[] { 3, -1, -1, -1, 1 })]
+    [InlineData(2, new int[] { 1, -1, -1, -1, -1 })]
+    [InlineData(3, new int[] { 2, -1, -1, -1, -1 })]
+    public async Task Distinct_KeepsOrderOfFirstOccurrence(int index, int[] expected)
+    {
+        // Distinct: row 1 [NULL, 3, 1, 2], row 2 [2], row 4 [NULL], row 5 [3, 1, NULL]. -1 is null in the
+        // expected values.
+        var sql = await AssertSameValuesAsDotNet(
+            e => e.DupNInts.Distinct().ElementAtOrDefault(index),
+            NullForMinusOne(expected));
+
+        Assert.Contains("arrayDistinct(arrayMap(x -> tuple(x), `a`.`dup_nints`))", sql);
+    }
+
+    [Fact]
+    public async Task Distinct_ThenOrderBy_PutsNullFirst()
+    {
+        // Row 1 [NULL, 1, 2, 3], row 5 [NULL, 1, 3].
+        var sql = await AssertSameValuesAsDotNet(
+            e => e.DupNInts.Distinct().OrderBy(n => n).ElementAtOrDefault(1),
+            [1, null, null, null, 1]);
+
+        Assert.Contains(
+            "arraySort(e -> tuple(e IS NOT NULL, e), arrayMap(x -> tupleElement(x, 1), arrayDistinct(arrayMap(x -> tuple(x), `a`.`dup_nints`))))",
+            sql);
+    }
+
+    [Fact]
+    public async Task Distinct_NonNullableElements_UsesArrayDistinct()
+    {
+        var sql = await AssertSameValuesAsDotNet(e => e.Ints.Distinct().Count(), [2, 1, 0, 1, 2]);
+
+        Assert.Contains("length(arrayDistinct(`a`.`ints`))", sql);
+        Assert.DoesNotContain("tuple", sql);
+    }
+
+    // ─── Nested arrays ──────────────────────────────────────────────
+
+    [Fact]
+    public async Task Any_NestedArrayEqualsNull_FailsInEfCorePreprocessing()
+    {
+        // EF Core QueryOptimizingExpressionVisitor rewrites Any(r => r == null) to Contains(null) before the
+        // provider gets the query. The C# compiler gives the null the type object for an int[] element, and
+        // the rewrite throws. An element of Array(Array(Int32)) is never NULL, so the predicate is always
+        // false.
+        await using var ctx = new ArrayLambdaNullsDbContext(_fixture.ConnectionString);
+
+        var exception = Assert.Throws<ArgumentException>(
+            () => ctx.Entities.Where(e => e.Matrix.Any(r => r == null)).ToQueryString());
+        Assert.Contains("Contains", exception.Message);
+    }
+
     // ─── FirstOrDefault() → arrayElement(arr, 1) ────────────────────
 
     [Fact]
@@ -341,6 +541,35 @@ public class ArrayLambdaNullableElementTests : IClassFixture<ArrayLambdaNullsFix
     }
 
     // ─── helpers ────────────────────────────────────────────────────
+
+    private static int?[] NullForMinusOne(int[] values)
+        => values.Select(v => v == -1 ? (int?)null : v).ToArray();
+
+    /// <summary>
+    /// Runs <paramref name="selector"/> on the server and with LINQ to Objects on all rows in id order, and
+    /// makes sure that both give <paramref name="expected"/>. Returns the SQL of the server query. Assert
+    /// the SQL in the test: EF Core can run a projection that it cannot translate on the client.
+    /// </summary>
+    private async Task<string> AssertSameValuesAsDotNet<T>(
+        Expression<Func<ArrayLambdaNullsEntity, T>> selector,
+        T[] expected)
+    {
+        await using var ctx = new ArrayLambdaNullsDbContext(_fixture.ConnectionString);
+
+        var rows = await ctx.Entities.AsNoTracking().OrderBy(e => e.Id).ToListAsync();
+        var dotNetValues = rows.AsQueryable().Select(selector).ToList();
+        Assert.Equal(expected, dotNetValues);
+
+        var query = ctx.Entities.OrderBy(e => e.Id).Select(selector);
+        var sql = query.ToQueryString();
+        var serverValues = await query.ToListAsync();
+        Assert.True(
+            expected.SequenceEqual(serverValues),
+            $"Expected [{string.Join(", ", expected)}], got [{string.Join(", ", serverValues)}].\n{sql}");
+
+        return sql;
+    }
+
 
     /// <summary>
     /// Runs <paramref name="predicate"/> on the server and with LINQ to Objects on all rows, and makes
