@@ -393,6 +393,7 @@ dotnet ef database update
 - Owned entities mapped to JSON (`.ToJson()`)
 - Queries that EF Core lowers to `CROSS APPLY` / `OUTER APPLY`, which ClickHouse has no equivalent for. This covers correlated `SelectMany` that selects the outer element or entity, `Take` inside a collection projection, and correlated collections over a `UNION` source.
 - Set operations after a client projection (for example `Union(...).FirstOrDefault()` on a client-evaluated shape)
+- `Any(r => r == null)` over an `Array(Array(T))` column. EF Core rewrites the predicate to `Contains(null)` before the provider gets the query, and this rewrite fails with an `ArgumentException`. The predicate is always false, because an element of a nested array is never NULL.
 
 ## Building
 

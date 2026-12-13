@@ -478,13 +478,14 @@ public class ClickHouseArrayLinqTranslator
         // arrayReverseSort(arr). ClickHouse's no-lambda form sorts by the elements
         // themselves, which is what `OrderBy(x => x)` requests — and emitting it without a
         // synthetic lambda keeps the SQL compact and avoids forcing a type mapping on the
-        // body when the identity translator would otherwise need one. An ascending sort of
-        // elements that can be NULL needs a key that puts NULL first, so it uses the lambda.
-        var isIdentity = IsIdentityLambda(lambda);
-        if (isIdentity && !(ascending && ElementCanBeNull(lambda.Parameters[0].Type, arrayMapping.ElementMapping)))
+        // body when the identity translator would otherwise need one.
+        if (IsIdentityLambda(lambda))
         {
             translated = ascending
-                ? _arrayTranslator.TranslateSort(arraySql, keyLambda: null)
+                ? _arrayTranslator.TranslateSort(
+                    arraySql,
+                    keyLambda: null,
+                    keyCanBeNull: ElementCanBeNull(lambda.Parameters[0].Type, arrayMapping.ElementMapping))
                 : _arrayTranslator.TranslateReverseSort(arraySql, keyLambda: null);
             return true;
         }
@@ -493,31 +494,23 @@ public class ClickHouseArrayLinqTranslator
         if (arrayLambda is null)
             return false;
 
+        // A key of a type that can hold null gets the key that sorts NULL first. The nullability
+        // processor removes it when the SQL of the key cannot be NULL, for example for `t ?? "zz"`.
         translated = ascending
-            ? _arrayTranslator.TranslateSort(arraySql, arrayLambda, KeyCanBeNull(lambda.Body.Type, arrayLambda, isIdentity))
+            ? _arrayTranslator.TranslateSort(arraySql, arrayLambda, keyCanBeNull: CanHoldNull(lambda.Body.Type))
             : _arrayTranslator.TranslateReverseSort(arraySql, arrayLambda);
         return true;
     }
 
-    /// <summary>
-    /// Returns <see langword="true"/> when the sort key can be NULL. The key of the identity lambda is the
-    /// element. A key of type <c>Nullable&lt;T&gt;</c> can be NULL also when the element cannot be NULL,
-    /// for example <c>n =&gt; n &gt; 1 ? n : null</c>. For a key of a reference type, such as
-    /// <see cref="string"/>, the CLR type does not tell, so the key can be NULL when the element can be NULL.
-    /// </summary>
-    private static bool KeyCanBeNull(Type keyType, ClickHouseArrayLambdaExpression keyLambda, bool isIdentity)
-        => isIdentity
-            ? keyLambda.Parameter.IsNullable
-            : Nullable.GetUnderlyingType(keyType) is not null
-                || (!keyType.IsValueType && keyLambda.Parameter.IsNullable);
+    private static bool CanHoldNull(Type type)
+        => !type.IsValueType || Nullable.GetUnderlyingType(type) is not null;
 
     /// <summary>
     /// An element of <c>Array(Nullable(T))</c> or <c>Array(LowCardinality(Nullable(T)))</c> can be NULL
     /// when its CLR type can hold null.
     /// </summary>
     private static bool ElementCanBeNull(Type elementType, RelationalTypeMapping elementMapping)
-        => (!elementType.IsValueType || Nullable.GetUnderlyingType(elementType) is not null)
-            && ClickHouseTypeMappingSource.IsNullableStoreType(elementMapping.StoreType);
+        => CanHoldNull(elementType) && ClickHouseTypeMappingSource.IsNullableStoreType(elementMapping.StoreType);
 
     private static bool IsIdentityLambda(LambdaExpression lambda)
         => lambda.Body is ParameterExpression p && p == lambda.Parameters[0];

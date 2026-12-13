@@ -261,6 +261,44 @@ public class ClickHouseSqlNullabilityProcessor : SqlNullabilityProcessor
         }
     }
 
+    /// <summary>
+    /// <c>ClickHouseArrayMethodTranslator.TranslateSort</c> sorts by <c>tuple(k IS NOT NULL, k)</c> when the
+    /// key <c>k</c> of <c>arraySort</c> can hold null, so that a NULL key sorts first. When this processor
+    /// finds that <c>k</c> cannot be NULL, the first item becomes TRUE. A sort by <c>tuple(TRUE, k)</c> gives
+    /// the same order as a sort by <c>k</c>, so the key becomes <c>k</c>, which ClickHouse sorts faster.
+    /// </summary>
+    protected override SqlExpression VisitSqlFunction(
+        SqlFunctionExpression sqlFunctionExpression,
+        bool allowOptimizedExpansion,
+        out bool nullable)
+    {
+        var visited = base.VisitSqlFunction(sqlFunctionExpression, allowOptimizedExpansion, out nullable);
+
+        if (visited is SqlFunctionExpression
+            {
+                IsBuiltIn: true,
+                Name: "arraySort",
+                Arguments:
+                [
+                    ClickHouseArrayLambdaExpression
+                    {
+                        Body: SqlFunctionExpression
+                        {
+                            IsBuiltIn: true,
+                            Name: "tuple",
+                            Arguments: [SqlConstantExpression { Value: true }, var key]
+                        }
+                    } keyLambda,
+                    var source
+                ]
+            } sort)
+        {
+            return sort.Update(sort.Instance, [keyLambda.Update(keyLambda.Parameter, key), source]);
+        }
+
+        return visited;
+    }
+
     protected override SqlExpression VisitCustomSqlExpression(
         SqlExpression sqlExpression,
         bool allowOptimizedExpansion,

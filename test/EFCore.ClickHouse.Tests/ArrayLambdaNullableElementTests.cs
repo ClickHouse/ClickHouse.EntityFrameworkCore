@@ -338,10 +338,11 @@ public class ArrayLambdaNullableElementTests : IClassFixture<ArrayLambdaNullsFix
     [Fact]
     public async Task OrderBy_Identity_PutsNullFirst()
     {
-        // ClickHouse arraySort puts NULL last. .NET OrderBy puts null first.
+        // ClickHouse arraySort puts NULL last. .NET OrderBy puts null first. arrayReverseSort puts NULL last,
+        // so the reversed result has NULL first.
         var sql = await AssertSameValuesAsDotNet(e => e.NInts.OrderBy(n => n).FirstOrDefault(), [null, 2, null, null, 1]);
 
-        Assert.Contains("arraySort(p -> tuple(p IS NOT NULL, p), `a`.`nints`)", sql);
+        Assert.Contains("arrayReverse(arrayReverseSort(`a`.`nints`))", sql);
     }
 
     [Fact]
@@ -349,7 +350,7 @@ public class ArrayLambdaNullableElementTests : IClassFixture<ArrayLambdaNullsFix
     {
         var sql = await AssertSameValuesAsDotNet(e => e.NTags.OrderBy(t => t).FirstOrDefault(), [null, "zzz", null, null, "b"]);
 
-        Assert.Contains("arraySort(p -> tuple(p IS NOT NULL, p), `a`.`ntags`)", sql);
+        Assert.Contains("arrayReverse(arrayReverseSort(`a`.`ntags`))", sql);
     }
 
     [Fact]
@@ -357,7 +358,7 @@ public class ArrayLambdaNullableElementTests : IClassFixture<ArrayLambdaNullsFix
     {
         var sql = await AssertSameValuesAsDotNet(e => e.LcNTags.OrderBy(t => t).FirstOrDefault(), [null, "zzz", null, null, "b"]);
 
-        Assert.Contains("arraySort(p -> tuple(p IS NOT NULL, p), `a`.`lc_ntags`)", sql);
+        Assert.Contains("arrayReverse(arrayReverseSort(`a`.`lc_ntags`))", sql);
     }
 
     [Fact]
@@ -365,7 +366,7 @@ public class ArrayLambdaNullableElementTests : IClassFixture<ArrayLambdaNullsFix
     {
         var sql = await AssertSameValuesAsDotNet(e => e.NIntList.OrderBy(n => n).FirstOrDefault(), [null, 2, null, null, 1]);
 
-        Assert.Contains("arraySort(p -> tuple(p IS NOT NULL, p), `a`.`nint_list`)", sql);
+        Assert.Contains("arrayReverse(arrayReverseSort(`a`.`nint_list`))", sql);
     }
 
     [Fact]
@@ -403,7 +404,7 @@ public class ArrayLambdaNullableElementTests : IClassFixture<ArrayLambdaNullsFix
             e => e.DupNInts.OrderBy(n => n).ElementAtOrDefault(index),
             NullForMinusOne(expected));
 
-        Assert.Contains("arraySort(p -> tuple(p IS NOT NULL, p), `a`.`dup_nints`)", sql);
+        Assert.Contains("arrayReverse(arrayReverseSort(`a`.`dup_nints`))", sql);
     }
 
     [Fact]
@@ -429,10 +430,42 @@ public class ArrayLambdaNullableElementTests : IClassFixture<ArrayLambdaNullsFix
         var sql = await AssertSameValuesAsDotNet(e => e.Ints.OrderBy(n => n).FirstOrDefault(), [1, 2, 0, 3, 1]);
         Assert.Contains("arraySort(`a`.`ints`)", sql);
 
-        // An empty Array(String) gives '' on the server and null in .NET, so this test uses a predicate.
+        // An empty Array(String) gives '' on the server and null in .NET, so this test uses a predicate. The
+        // key type string can hold null, so the translator adds the key that sorts NULL first, and the
+        // nullability processor removes it because upperUTF8(p) is not NULL for an Array(String) element.
         sql = await AssertSameRowsAsDotNet(e => e.Tags.OrderBy(t => t.ToUpper()).FirstOrDefault() == "b", [4, 5]);
         Assert.Contains("arraySort(p -> upperUTF8(p), `a`.`tags`)", sql);
         Assert.DoesNotContain("tuple(", sql);
+    }
+
+    [Fact]
+    public async Task OrderBy_CoalesceStringKey_HasNoNullKey()
+    {
+        // The key is never NULL, so the nullability processor removes the key that sorts NULL first.
+        var sql = await AssertSameValuesAsDotNet(e => e.NTags.OrderBy(t => t ?? "zz").FirstOrDefault(), ["a", "zzz", null, null, "b"]);
+
+        Assert.Contains("arraySort(p -> COALESCE(p, 'zz'), `a`.`ntags`)", sql);
+    }
+
+    [Fact]
+    public async Task OrderBy_NullableStringKey_PutsNullKeyFirst()
+    {
+        var sql = await AssertSameValuesAsDotNet(
+            e => e.NTags.OrderBy(t => t == null ? null : t.ToUpper()).FirstOrDefault(),
+            [null, "zzz", null, null, "b"]);
+
+        Assert.Contains("arraySort(p -> tuple(", sql);
+        Assert.Contains(" IS NOT NULL, ", sql);
+    }
+
+    [Fact]
+    public async Task OrderBy_NullStringKey_NonNullableElements_PutsNullKeyFirst()
+    {
+        // Row 1 ['a', 'b'] has the keys ['a', null], so 'b' comes first. An empty Array(String) gives '' on the
+        // server and null in .NET, so this test uses a predicate.
+        var sql = await AssertSameRowsAsDotNet(e => e.Tags.OrderBy(t => t == "b" ? null : t).FirstOrDefault() == "b", [1, 4, 5]);
+
+        Assert.Contains("arraySort(p -> tuple(", sql);
     }
 
     // ─── Distinct() → arrayDistinct(arr) ────────────────────────────
@@ -499,8 +532,27 @@ public class ArrayLambdaNullableElementTests : IClassFixture<ArrayLambdaNullsFix
             [1, null, null, null, 1]);
 
         Assert.Contains(
-            "arraySort(e -> tuple(e IS NOT NULL, e), arrayMap(x -> tupleElement(x, 1), arrayDistinct(arrayMap(x -> tuple(x), `a`.`dup_nints`))))",
+            "arrayReverse(arrayReverseSort(arrayMap(x -> tupleElement(x, 1), arrayDistinct(arrayMap(x -> tuple(x), `a`.`dup_nints`)))))",
             sql);
+    }
+
+    [Fact]
+    public async Task OrderBy_ThenDistinct_KeepsOneNull()
+    {
+        // Row 1 [NULL, 1, 2, 3], row 5 [NULL, 1, 3].
+        var sql = await AssertSameValuesAsDotNet(
+            e => e.DupNInts.OrderBy(n => n).Distinct().ElementAtOrDefault(1),
+            [1, null, null, null, 1]);
+
+        Assert.Contains("arrayDistinct(arrayMap(x -> tuple(x), arrayReverse(arrayReverseSort(`a`.`dup_nints`))))", sql);
+    }
+
+    [Fact]
+    public async Task Distinct_ContainsNull_MatchesNullElements()
+    {
+        var sql = await AssertSameRowsAsDotNet(e => e.NTags.Distinct().Contains(null), [1, 4]);
+
+        Assert.Contains("has(arrayMap(x -> tupleElement(x, 1), arrayDistinct(", sql);
     }
 
     [Fact]
@@ -520,7 +572,7 @@ public class ArrayLambdaNullableElementTests : IClassFixture<ArrayLambdaNullsFix
         // EF Core QueryOptimizingExpressionVisitor rewrites Any(r => r == null) to Contains(null) before the
         // provider gets the query. The C# compiler gives the null the type object for an int[] element, and
         // the rewrite throws. An element of Array(Array(Int32)) is never NULL, so the predicate is always
-        // false.
+        // false. If EF Core accepts the query, change this test to compare the rows with .NET.
         await using var ctx = new ArrayLambdaNullsDbContext(_fixture.ConnectionString);
 
         var exception = Assert.Throws<ArgumentException>(

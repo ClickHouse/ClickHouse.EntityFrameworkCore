@@ -245,15 +245,24 @@ public class ClickHouseArrayMethodTranslator : IMethodCallTranslator, IMemberTra
     /// <summary>
     /// <c>arraySort(arr)</c> or <c>arraySort(key, arr)</c>. ClickHouse <c>arraySort</c> puts a NULL key
     /// last, but .NET <c>OrderBy</c> puts a null key first. When <paramref name="keyCanBeNull"/> is
-    /// <see langword="true"/>, the key <c>k</c> becomes <c>tuple(k IS NOT NULL, k)</c>, so that a NULL key
-    /// sorts first. <paramref name="keyLambda"/> must not be <see langword="null"/> in this case.
+    /// <see langword="true"/>:
+    /// <list type="bullet">
+    ///   <item>Without a key, the result is <c>arrayReverse(arrayReverseSort(arr))</c>.
+    ///   <c>arrayReverseSort</c> puts NULL last, so the reversed array has NULL first. Elements with
+    ///   equal keys are equal, so the reversed order of equal elements is not visible.</item>
+    ///   <item>With a key <c>k</c>, the key becomes <c>tuple(k IS NOT NULL, k)</c>, so that a NULL key
+    ///   sorts first. When <c>k</c> cannot be NULL, <c>ClickHouseSqlNullabilityProcessor</c> removes
+    ///   the tuple again.</item>
+    /// </list>
     /// </summary>
     public SqlExpression TranslateSort(SqlExpression source, ClickHouseArrayLambdaExpression? keyLambda, bool keyCanBeNull = false)
     {
+        if (keyCanBeNull && keyLambda is null)
+            return TranslateReverse(TranslateReverseSort(source, keyLambda: null));
+
         if (keyCanBeNull)
         {
-            ArgumentNullException.ThrowIfNull(keyLambda);
-            var key = keyLambda.Body;
+            var key = keyLambda!.Body;
             var keyIsNotNull = _sqlExpressionFactory.IsNotNull(key);
             var tupleMapping = new ClickHouseTupleTypeMapping([keyIsNotNull.TypeMapping!, key.TypeMapping!]);
             keyLambda = keyLambda.Update(keyLambda.Parameter, Tuple([keyIsNotNull, key], tupleMapping));
