@@ -14,7 +14,7 @@ public class ClickHouseMapTypeMapping : RelationalTypeMapping
         typeof(DbDataReader).GetRuntimeMethod(nameof(DbDataReader.GetValue), [typeof(int)])!;
 
     private static readonly MethodInfo ConvertMapMethod =
-        typeof(ClickHouseMapTypeMapping).GetMethod(nameof(ConvertMap), BindingFlags.Static | BindingFlags.NonPublic)!;
+        typeof(ClickHouseCompositeMaterialization).GetMethod(nameof(ClickHouseCompositeMaterialization.ConvertMap))!;
 
     public RelationalTypeMapping KeyMapping { get; }
     public RelationalTypeMapping ValueMapping { get; }
@@ -78,29 +78,6 @@ public class ClickHouseMapTypeMapping : RelationalTypeMapping
                 && ClickHouseComponentConversion.CanPassThrough(ValueMapping)));
 
         return converted.Type == ClrType ? converted : Expression.Convert(converted, ClrType);
-    }
-
-    private static Dictionary<TKey, TValue> ConvertMap<TKey, TValue>(
-        object value,
-        Func<object, TKey> convertKey,
-        Func<object, TValue> convertValue,
-        bool canPassThrough)
-        where TKey : notnull
-    {
-        // See ClickHouseComponentConversion.CanPassThrough for when a dictionary the driver already
-        // typed needs no rebuilding.
-        if (canPassThrough && value is Dictionary<TKey, TValue> alreadyTyped)
-            return alreadyTyped;
-
-        var source = (IDictionary)value;
-        var result = new Dictionary<TKey, TValue>(source.Count);
-        foreach (DictionaryEntry entry in source)
-        {
-            result[convertKey(entry.Key)] =
-                entry.Value is null or DBNull ? default! : convertValue(entry.Value);
-        }
-
-        return result;
     }
 
     protected override string GenerateNonNullSqlLiteral(object value)

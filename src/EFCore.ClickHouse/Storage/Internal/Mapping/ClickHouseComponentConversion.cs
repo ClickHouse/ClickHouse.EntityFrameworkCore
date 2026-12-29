@@ -4,6 +4,7 @@ using System.Collections.Concurrent;
 using System.Linq.Expressions;
 using Microsoft.EntityFrameworkCore.Query;
 using Microsoft.EntityFrameworkCore.Storage;
+using Microsoft.EntityFrameworkCore.Storage.ValueConversion;
 
 namespace ClickHouse.EntityFrameworkCore.Storage.Internal.Mapping;
 
@@ -45,6 +46,13 @@ internal static class ClickHouseComponentConversion
 
     private static readonly ConcurrentDictionary<(RelationalTypeMapping Mapping, Type Target), ComponentReader> ReaderCache = new();
     private static readonly ConcurrentDictionary<RelationalTypeMapping, bool> NeedsConversionCache = new();
+
+    /// <summary>
+    /// Set while EF Core is generating precompiled query source. Composite readers then reject
+    /// <see cref="ValueConverter"/> expressions that capture runtime state, which cannot be emitted
+    /// as C#. Ordinary queries still compile those converters.
+    /// </summary>
+    internal static readonly AsyncLocal<bool> IsPrecompiling = new();
 
     /// <summary>
     /// Reports whether reading <paramref name="mapping"/> changes the value the driver produced.
@@ -116,11 +124,11 @@ internal static class ClickHouseComponentConversion
     /// where <c>TComponent</c> is <paramref name="componentType"/>.
     /// </summary>
     /// <remarks>
-    /// The converter is compiled once per mapping and embedded as a constant. An inline
+    /// The converter is compiled once per mapping and embedded as a liftable constant. An inline
     /// <see cref="Expression.Lambda(Expression, ParameterExpression[])"/> would instead be rebuilt on
-    /// every materialization, allocating a delegate per row for every composite column. The trade-off
-    /// is that a constant holding a delegate cannot be quoted, so composite columns whose components
-    /// convert are not usable from precompiled queries.
+    /// every materialization, allocating a delegate per row for every composite column. The compiled
+    /// delegate is the runtime value; the quotable lambda is what EF Core emits into precompiled
+    /// query source.
     /// </remarks>
     public static Expression CreateConverter(RelationalTypeMapping mapping, Type componentType)
     {
@@ -164,11 +172,19 @@ internal static class ClickHouseComponentConversion
 
     private static ComponentReader BuildReader(RelationalTypeMapping mapping, Type componentType)
     {
-        var parameter = Expression.Parameter(typeof(object), "component");
+        // EF Core's precompiled-query optimizer compares parameter expressions by name, and it
+        // walks into lambda bodies while looking for common fragments. Two readers that share a
+        // parameter name — a typed Array/Map reader and a boxed Tuple reader for the same
+        // component, or DateTimeOffset[] and DateTimeOffset?[] — then look like they share the
+        // inner conversion call. The optimizer lifts that call out of the lambdas, and the
+        // generated source no longer compiles. A name unique to this mapping and target type
+        // keeps those fragments distinct, while identical readers still share a cached lambda.
+        var parameter = Expression.Parameter(typeof(object), ReaderParameterName(mapping, componentType));
         var body = mapping.CustomizeDataReaderExpression(parameter);
 
         if (mapping.Converter is { } valueConverter)
         {
+            EnsureConverterQuotable(mapping, valueConverter);
             body = Coerce(body, valueConverter.ProviderClrType, mapping, componentType);
             body = Expression.Invoke(valueConverter.ConvertFromProviderExpression, body);
         }
@@ -207,29 +223,73 @@ internal static class ClickHouseComponentConversion
     }
 
     private static ComponentReader GetReader(RelationalTypeMapping mapping, Type componentType)
-        => ReaderCache.GetOrAdd(
+    {
+        if (mapping.Converter is { } converter)
+            EnsureConverterQuotable(mapping, converter);
+
+        return ReaderCache.GetOrAdd(
             (mapping, componentType),
             static key => BuildReader(key.Mapping, key.Target));
+    }
 
-    private static Delegate Compile(RelationalTypeMapping mapping, Type componentType)
+    /// <summary>
+    /// Builds a C# identifier unique to this mapping and target type, used as the reader lambda
+    /// parameter name.
+    /// </summary>
+    private static string ReaderParameterName(RelationalTypeMapping mapping, Type componentType)
     {
-        var parameter = Expression.Parameter(typeof(object), "component");
-        var body = mapping.CustomizeDataReaderExpression(parameter);
-
-        if (mapping.Converter is { } valueConverter)
+        var raw = $"{mapping.StoreType}_{mapping.ClrType.Name}_{componentType.Name}";
+        if (mapping.Converter is { } converter)
         {
-            // Step 1 produces the provider CLR type, which is what the converter accepts.
-            body = Coerce(body, valueConverter.ProviderClrType, mapping, componentType);
-            body = Expression.Invoke(valueConverter.ConvertFromProviderExpression, body);
+            raw += $"_conv_{converter.ProviderClrType.Name}_{converter.ModelClrType.Name}_{converter.ConvertFromProviderExpression}";
         }
 
-        body = Coerce(body, componentType, mapping, componentType);
+        var chars = new char[raw.Length + 1];
+        chars[0] = 'c';
+        for (var i = 0; i < raw.Length; i++)
+        {
+            var ch = raw[i];
+            chars[i + 1] = char.IsLetterOrDigit(ch) ? ch : '_';
+        }
 
-        return Expression.Lambda(
-                typeof(Func<,>).MakeGenericType(typeof(object), componentType),
-                body,
-                parameter)
-            .Compile();
+        return new string(chars);
+    }
+
+    private static void EnsureConverterQuotable(RelationalTypeMapping mapping, ValueConverter converter)
+    {
+        // A captured local becomes a non-literal constant. EF Core then lifts the closed-over
+        // parameter out of the reader lambda and the generated precompiled source does not compile.
+        // Runtime queries can still compile the converter, so the check is limited to precompilation.
+        if (!IsPrecompiling.Value || !ContainsNonLiteralConstant(converter.ConvertFromProviderExpression))
+            return;
+
+        throw new NotSupportedException(
+            $"The ClickHouse provider cannot precompile a query that reads a composite component of store type '{mapping.StoreType}' "
+            + "because its ValueConverter captures runtime state. Use a converter whose expression tree contains only literals and "
+            + "public member or static calls, or run the query without precompilation.");
+    }
+
+    private static bool ContainsNonLiteralConstant(Expression expression)
+    {
+        var finder = new NonLiteralConstantFinder();
+        finder.Visit(expression);
+        return finder.Found;
+    }
+
+    private sealed class NonLiteralConstantFinder : ExpressionVisitor
+    {
+        public bool Found { get; private set; }
+
+        public override Expression? Visit(Expression? node)
+            => Found ? node : base.Visit(node);
+
+        protected override Expression VisitConstant(ConstantExpression node)
+        {
+            if (!LiftableConstantExpressionHelpers.IsLiteral(node.Value))
+                Found = true;
+
+            return node;
+        }
     }
 
     private static Expression Coerce(
