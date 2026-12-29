@@ -456,6 +456,90 @@ public class NullableClrElementMigrationTests : IAsyncLifetime
     }
 }
 
+public class NullableElementReadFixture : IAsyncLifetime
+{
+    public string ConnectionString { get; private set; } = string.Empty;
+
+    public async Task InitializeAsync()
+    {
+        ConnectionString = await SharedContainer.GetConnectionStringAsync();
+
+        await using var context = new NullableElementReadDbContext(ConnectionString);
+        await context.Database.EnsureCreatedAsync();
+        context.Entities.AddRange(
+            new NullableElementReadEntity { Id = 1, NInts = [5, null], NFloats = [1.5f], NDates = [new DateOnly(2024, 1, 2)] },
+            new NullableElementReadEntity { Id = 2, NInts = [null], NFloats = [null], NDates = [null] });
+        await context.SaveChangesAsync();
+    }
+
+    public Task DisposeAsync() => Task.CompletedTask;
+}
+
+/// <summary>
+/// Projections of one element of an array with <c>Nullable(T)</c> elements, where the driver gives
+/// a different type than the element type. Each test runs with the column types from the CLR types
+/// and with the same types from <c>HasColumnType</c>.
+/// </summary>
+public class NullableElementReadTests : IClassFixture<NullableElementReadFixture>
+{
+    private readonly NullableElementReadFixture _fixture;
+
+    public NullableElementReadTests(NullableElementReadFixture fixture) => _fixture = fixture;
+
+    private NullableElementReadDbContext CreateContext(bool hasColumnType)
+        => hasColumnType
+            ? new NullableElementReadColumnTypesDbContext(_fixture.ConnectionString)
+            : new NullableElementReadDbContext(_fixture.ConnectionString);
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Select_ArithmeticOnIntElement_ConvertsWiderServerType(bool hasColumnType)
+    {
+        await using var context = CreateContext(hasColumnType);
+
+        var values = await context.Entities.OrderBy(e => e.Id).Select(e => e.NInts[0] + 1).ToListAsync();
+
+        Assert.Equal([6, null], values);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Sum_IntElement_ConvertsWiderServerType(bool hasColumnType)
+    {
+        await using var context = CreateContext(hasColumnType);
+
+        Assert.Equal(5, await context.Entities.SumAsync(e => e.NInts[0]));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Select_ArithmeticOnFloatElement_ConvertsWiderServerType(bool hasColumnType)
+    {
+        await using var context = CreateContext(hasColumnType);
+
+        var values = await context.Entities.OrderBy(e => e.Id).Select(e => e.NFloats[0] * 2).ToListAsync();
+
+        Assert.Equal([3f, null], values);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Select_DateOnlyElement_ConvertsDateTime(bool hasColumnType)
+    {
+        await using var context = CreateContext(hasColumnType);
+
+        var byIndex = await context.Entities.OrderBy(e => e.Id).Select(e => e.NDates[0]).ToListAsync();
+        Assert.Equal([new DateOnly(2024, 1, 2), null], byIndex);
+
+        var first = await context.Entities.OrderBy(e => e.Id).Select(e => e.NDates.FirstOrDefault()).ToListAsync();
+        Assert.Equal([new DateOnly(2024, 1, 2), null], first);
+    }
+}
+
 public enum NullableClrElementColor
 {
     Red,
@@ -614,4 +698,50 @@ internal sealed class NullableClrElementsModelCacheKeyFactory : IModelCacheKeyFa
             NullableClrElementsColumnTypesDbContext c => (c.GetType(), c.ModelKey, designTime),
             _ => (context.GetType(), designTime),
         };
+}
+
+public class NullableElementReadEntity
+{
+    public long Id { get; set; }
+    public int?[] NInts { get; set; } = [];
+    public float?[] NFloats { get; set; } = [];
+    public DateOnly?[] NDates { get; set; } = [];
+}
+
+public class NullableElementReadDbContext : DbContext
+{
+    public DbSet<NullableElementReadEntity> Entities => Set<NullableElementReadEntity>();
+
+    private readonly string _connectionString;
+
+    public NullableElementReadDbContext(string connectionString) => _connectionString = connectionString;
+
+    protected override void OnConfiguring(DbContextOptionsBuilder optionsBuilder)
+        => optionsBuilder.UseClickHouse(_connectionString);
+
+    protected override void OnModelCreating(ModelBuilder modelBuilder)
+        => modelBuilder.Entity<NullableElementReadEntity>(entity =>
+        {
+            entity.ToTable("nullable_element_read", t => t.HasMergeTreeEngine().WithOrderBy("Id"));
+            entity.HasKey(e => e.Id);
+        });
+}
+
+public class NullableElementReadColumnTypesDbContext : NullableElementReadDbContext
+{
+    public NullableElementReadColumnTypesDbContext(string connectionString)
+        : base(connectionString)
+    {
+    }
+
+    protected override void OnModelCreating(ModelBuilder modelBuilder)
+    {
+        base.OnModelCreating(modelBuilder);
+        modelBuilder.Entity<NullableElementReadEntity>(entity =>
+        {
+            entity.Property(e => e.NInts).HasColumnType("Array(Nullable(Int32))");
+            entity.Property(e => e.NFloats).HasColumnType("Array(Nullable(Float32))");
+            entity.Property(e => e.NDates).HasColumnType("Array(Nullable(Date32))");
+        });
+    }
 }

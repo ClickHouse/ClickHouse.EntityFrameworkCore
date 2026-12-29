@@ -1,3 +1,4 @@
+using System.Linq.Expressions;
 using System.Reflection;
 using Microsoft.EntityFrameworkCore.Storage;
 
@@ -21,8 +22,8 @@ namespace ClickHouse.EntityFrameworkCore.Storage.Internal.Mapping;
 /// </para>
 /// <para>
 /// This wrapper exists for that single purpose: report <c>Nullable&lt;T&gt;</c> as the CLR
-/// type while delegating every other concern (data-reader method, SQL literal generation,
-/// type facets) to the inner scalar mapping. Reference-type elements don't need it — their
+/// type while delegating every other concern (data-reader method, read conversion, SQL literal
+/// generation, type facets) to the inner scalar mapping. Reference-type elements don't need it — their
 /// runtime type is identical with or without the C# nullable-reference annotation —
 /// and neither does <c>LowCardinality(T)</c> alone (storage-only encoding, same CLR type).
 /// </para>
@@ -87,6 +88,14 @@ public sealed class ClickHouseNullableElementMapping : RelationalTypeMapping
         => new ClickHouseNullableElementMapping(parameters, Inner);
 
     public override MethodInfo GetDataReaderMethod() => Inner.GetDataReaderMethod();
+
+    /// <summary>
+    /// The value from the driver can have a different type than the element: <c>DateTime</c> for
+    /// <c>DateOnly</c>, or <c>Int64</c> for <c>e.Ids[0] + 1</c>. EF Core checks for NULL before it
+    /// calls this conversion.
+    /// </summary>
+    public override Expression CustomizeDataReaderExpression(Expression expression)
+        => Inner.CustomizeDataReaderExpression(expression);
 
     protected override string GenerateNonNullSqlLiteral(object value) => Inner.GenerateSqlLiteral(value);
 }
