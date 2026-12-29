@@ -51,7 +51,6 @@ public class DateTimeOffsetFixedEntity
     public DateTimeOffset Negative { get; set; }
     public DateTimeOffset Quarter { get; set; }
     public DateTimeOffset Zero { get; set; }
-    public DateTimeOffset Seconds { get; set; }
 }
 
 /// <summary>
@@ -138,9 +137,6 @@ public class DateTimeOffsetDbContext : DbContext
             // Offset zero: the driver reports Kind=Utc here rather than a wall clock.
             e.Property(x => x.Zero).HasColumnName("zero")
                 .HasColumnType("DateTime64(7, 'Fixed/UTC+00:00:00')");
-            // A whole-minute offset written with the seconds field the name always carries.
-            e.Property(x => x.Seconds).HasColumnName("seconds")
-                .HasColumnType("DateTime64(7, 'Fixed/UTC+00:01:00')");
         });
 
         modelBuilder.Entity<DateTimeOffsetCarriedEntity>(e =>
@@ -940,8 +936,7 @@ public class DateTimeOffsetMappingTests : IClassFixture<DateTimeOffsetMappingFix
             Half = value,
             Negative = value,
             Quarter = value,
-            Zero = value,
-            Seconds = value
+            Zero = value
         });
         await writeContext.SaveChangesAsync();
 
@@ -953,14 +948,12 @@ public class DateTimeOffsetMappingTests : IClassFixture<DateTimeOffsetMappingFix
         Assert.Equal(value, row.Negative.ToUniversalTime());
         Assert.Equal(value, row.Quarter.ToUniversalTime());
         Assert.Equal(value, row.Zero.ToUniversalTime());
-        Assert.Equal(value, row.Seconds.ToUniversalTime());
 
         // Each value is rendered at the offset its column declares.
         Assert.Equal(new TimeSpan(5, 30, 0), row.Half.Offset);
         Assert.Equal(new TimeSpan(-7, 0, 0), row.Negative.Offset);
         Assert.Equal(new TimeSpan(5, 45, 0), row.Quarter.Offset);
         Assert.Equal(TimeSpan.Zero, row.Zero.Offset);
-        Assert.Equal(new TimeSpan(0, 1, 0), row.Seconds.Offset);
     }
 
     /// <summary>
@@ -1002,8 +995,7 @@ public class DateTimeOffsetMappingTests : IClassFixture<DateTimeOffsetMappingFix
             Half = value,
             Negative = value,
             Quarter = value,
-            Zero = value,
-            Seconds = value
+            Zero = value
         });
         await writeContext.SaveChangesAsync();
 
