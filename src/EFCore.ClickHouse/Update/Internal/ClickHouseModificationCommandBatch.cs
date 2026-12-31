@@ -1,4 +1,5 @@
 using ClickHouse.EntityFrameworkCore.Storage.Internal;
+using ClickHouse.EntityFrameworkCore.Storage.Internal.Mapping;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.EntityFrameworkCore.Update;
@@ -103,10 +104,14 @@ public class ClickHouseModificationCommandBatch : ModificationCommandBatch
                 for (var i = 0; i < writeColumns.Count; i++)
                 {
                     var column = writeColumns[i];
+                    var value = column.Value;
                     if (column.TypeMapping is { } mapping)
-                        ClickHouseWriteValidation.Validate(mapping, column.Value, column.ColumnName);
+                    {
+                        ClickHouseWriteValidation.Validate(mapping, value, column.ColumnName);
+                        value = ClickHouseComponentConversion.ConvertToProvider(mapping, value);
+                    }
 
-                    row[i] = column.Value ?? DBNull.Value;
+                    row[i] = value ?? DBNull.Value;
                 }
                 return row;
             });

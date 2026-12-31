@@ -120,16 +120,16 @@ ALTER TABLE readings MODIFY COLUMN RecordedAt DateTime64(6, 'UTC')
 
 The provider knows only the column type in your model. If the model has `'UTC'` and the table has `'Asia/Tokyo'`, the values that you read are 9 hours off, and there is no error.
 
-**Precision.** Precision 7 is one .NET tick (100 ns), so a value keeps all its digits. A smaller precision drops the digits below it, in the column and in a value that you compare with it:
+**Precision.** Precision 7 is one .NET tick (100 ns), so a value keeps all its digits. A smaller precision drops the digits below it, in the column and in a value that you compare with it. Before 1970, driver 1.5.0 rounds up in the column, so a filter with the full value does not find the row:
 
 ```csharp
 b.Property(e => e.RecordedAt).HasPrecision(3);                         // DateTime64(3, 'UTC')
 b.Property(e => e.RecordedAt).HasColumnType("DateTime64(3, 'UTC')");   // the same
 ```
 
-**Range.** A precision of 7 or less holds all `DateTimeOffset` values. Other types hold fewer dates: precision 9 holds 1677 to 2262, precision 8 ends in 4892, and `DateTime` holds 1970 to 2106. `SaveChanges` and `BulkInsertAsync` throw an exception for a value outside the range, also inside an `Array`, `Map` or `Tuple`. The provider does not check a query parameter. For a date outside the range, the result depends on the ClickHouse version: on 26.3 and older, a date after 2106 in a filter on a `DateTime` column becomes a different date.
+**Range.** A precision of 7 or less holds all `DateTimeOffset` values. Other types hold fewer dates: precision 9 holds 1677 to 2262, precision 8 ends in 4892, and `DateTime` holds 1970 to 2106. For a value outside the range, `SaveChanges` and `BulkInsertAsync` throw an exception, also inside an `Array`, `Map` or `Tuple`. A constant in a query throws too, for example `e.CreatedAt <= DateTimeOffset.MaxValue` for a `DateTime` column. The provider does not check a query parameter, and the result then depends on the ClickHouse version: on 26.3 and older, a date after 2106 in a filter on a `DateTime` column becomes a different date.
 
-`DateTimeOffset.MinValue` and `MaxValue` work as the open ends of a range filter on ClickHouse 26.7 and later. An older server reads a date outside 1900 to 2299 in a query as the nearest end of that range, so such a filter does not find a row that stores `MinValue` or `MaxValue`.
+With a precision of 7 or less, `DateTimeOffset.MinValue` and `MaxValue` work as the open ends of a range filter on ClickHouse 26.7 and later. An older server reads a date outside 1900 to 2299 in a query as the nearest end of that range, so such a filter does not find a row that stores `MinValue` or `MaxValue`.
 
 `DateTimeOffset` members such as `.Year` and `.UtcDateTime` do not translate to SQL yet ([#55](https://github.com/ClickHouse/ClickHouse.EntityFrameworkCore/issues/55)).
 

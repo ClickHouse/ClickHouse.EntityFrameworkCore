@@ -147,6 +147,9 @@ public class ClickHouseTypeMappingSource : RelationalTypeMappingSource
     // Matches a single-quoted string like 'UTC' or 'Asia/Tokyo'
     private static readonly Regex TimezoneRegex = new(@"'([^']+)'", RegexOptions.Compiled);
 
+    // The name in a Tuple item such as "at DateTime64(6)" or "`my name` Int32".
+    private static readonly Regex TupleItemNameRegex = new(@"^(\w+|`[^`]+`|""[^""]+"")\s+(?=\w)", RegexOptions.Compiled);
+
     // One wrapper for each inner mapping. EF Core caches mappings by a key that holds the element
     // mapping by reference, so a new wrapper for each FindMapping(IElementType) call adds new
     // cache entries each time a model is built.
@@ -548,20 +551,28 @@ public class ClickHouseTypeMappingSource : RelationalTypeMappingSource
         return new ClickHouseNullableElementMapping(inner);
     }
 
-    /// <summary>
-    /// Resolves a store type to a mapping that has the CLR type <paramref name="clrType"/>.
-    /// <c>FindMapping(Type, string)</c> can return a mapping with the default CLR type of the store type,
-    /// for example <see cref="DateOnly"/> for <c>Date32</c> when <paramref name="clrType"/> is
-    /// <see cref="DateTime"/>. The result is then the mapping of the CLR type, with the given store type.
-    /// </summary>
+    /// <summary>Resolves a store type to a mapping that has the CLR type <paramref name="clrType"/>.</summary>
     private RelationalTypeMapping? FindMappingForClrType(string storeType, Type clrType)
     {
+        var storeTypeMapping = FindMapping(storeType);
+        if (storeTypeMapping is null || storeTypeMapping.ClrType == clrType)
+            return storeTypeMapping;
+
+        // The mapping of an enum gives its name, but a number column has its number.
+        if (clrType.IsEnum && storeTypeMapping is ClickHouseIntegerTypeMapping or ClickHouseInt32TypeMapping)
+        {
+            var converterType = typeof(EnumToNumberConverter<,>).MakeGenericType(clrType, storeTypeMapping.ClrType);
+            return (RelationalTypeMapping)storeTypeMapping.WithComposedConverter(
+                (ValueConverter)Activator.CreateInstance(converterType)!);
+        }
+
         var mapping = FindMapping(clrType, storeType);
         if (mapping?.ClrType == clrType)
             return mapping;
 
+        // FindMapping(Type, string) can prefer the store type: it gives DateOnly for DateTime and Date32.
         if (FindMapping(clrType) is not { } clrTypeMapping)
-            return mapping ?? FindMapping(storeType);
+            return storeTypeMapping;
 
         RelationalTypeMappingInfo? cloneInfo =
             new RelationalTypeMappingInfo(type: clrType, storeTypeName: storeType, storeTypeNameBase: null);
@@ -646,7 +657,10 @@ public class ClickHouseTypeMappingSource : RelationalTypeMappingSource
                 return null;
 
             var componentClrTypes = mappingInfo.ClrType is { IsGenericType: true } dictionaryType
-                && dictionaryType.GetGenericTypeDefinition() == typeof(Dictionary<,>)
+                && dictionaryType.GetGenericTypeDefinition() is var definition
+                && (definition == typeof(Dictionary<,>)
+                    || definition == typeof(IDictionary<,>)
+                    || definition == typeof(IReadOnlyDictionary<,>))
                     ? dictionaryType.GetGenericArguments()
                     : null;
 
@@ -696,7 +710,8 @@ public class ClickHouseTypeMappingSource : RelationalTypeMappingSource
             var elementMappings = new List<RelationalTypeMapping>();
             for (var i = 0; i < innerTypes.Count; i++)
             {
-                var mapping = FindComponentMapping(innerTypes[i], componentClrTypes?[i]);
+                var innerType = TupleItemNameRegex.Replace(innerTypes[i], "");
+                var mapping = FindComponentMapping(innerType, componentClrTypes?[i]);
                 if (mapping is null)
                     return null;
                 elementMappings.Add(mapping);

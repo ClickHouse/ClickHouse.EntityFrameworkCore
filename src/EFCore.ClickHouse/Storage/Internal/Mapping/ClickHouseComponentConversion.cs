@@ -1,10 +1,12 @@
+using System.Collections;
 using System.Linq.Expressions;
+using System.Runtime.CompilerServices;
 using Microsoft.EntityFrameworkCore.Storage;
 
 namespace ClickHouse.EntityFrameworkCore.Storage.Internal.Mapping;
 
 /// <summary>
-/// Applies the read conversions of the component mappings to a value of an <c>Array</c>, <c>Map</c> or
+/// Applies the conversions of the component mappings to a value of an <c>Array</c>, <c>Map</c> or
 /// <c>Tuple</c> column.
 /// </summary>
 /// <remarks>
@@ -94,5 +96,43 @@ internal static class ClickHouseComponentConversion
             ? default!
             : throw new InvalidCastException(
                 $"A component of the column is NULL, but its type in the model is '{typeof(T)}', which does not accept null.");
+    }
+
+    /// <summary>
+    /// Applies the value converters of the components to a composite value that goes to the driver. Without
+    /// them, the driver writes the number of an enum to an <c>Enum8</c> column, and that number can have a
+    /// different label. The converter of the column itself is not applied (#54).
+    /// </summary>
+    public static object? ConvertToProvider(RelationalTypeMapping mapping, object? value)
+    {
+        if (GetComponents(mapping).All(CanKeepTypedValue))
+            return value;
+
+        switch (mapping)
+        {
+            case ClickHouseNullableElementMapping nullable:
+                return ConvertComponent(nullable.Inner, value);
+
+            case ClickHouseArrayTypeMapping array when value is IEnumerable elements:
+                return elements.Cast<object?>().Select(element => ConvertComponent(array.ElementMapping, element)).ToArray();
+
+            case ClickHouseMapTypeMapping map when value is IDictionary entries:
+                var result = new Dictionary<object, object?>(entries.Count);
+                foreach (DictionaryEntry entry in entries)
+                    result[ConvertComponent(map.KeyMapping, entry.Key)!] = ConvertComponent(map.ValueMapping, entry.Value);
+                return result;
+
+            // The driver accepts an array for a Tuple.
+            case ClickHouseTupleTypeMapping tuple when value is ITuple items:
+                return tuple.ElementMappings.Select((item, i) => ConvertComponent(item, items[i])).ToArray();
+
+            default:
+                return value;
+        }
+
+        static object? ConvertComponent(RelationalTypeMapping mapping, object? component)
+            => mapping is ClickHouseNullableElementMapping || mapping.Converter is not { } converter
+                ? ConvertToProvider(mapping, component)
+                : ConvertToProvider(mapping, converter.ConvertToProvider(component));
     }
 }

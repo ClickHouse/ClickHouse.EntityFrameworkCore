@@ -1,4 +1,5 @@
 using ClickHouse.EntityFrameworkCore.Storage.Internal;
+using ClickHouse.EntityFrameworkCore.Storage.Internal.Mapping;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Metadata;
@@ -49,8 +50,9 @@ public static class ClickHouseBulkInsertExtensions
             for (var i = 0; i < accessors.Count; i++)
             {
                 var value = accessors[i].GetClrValue(entity);
-                ClickHouseWriteValidation.Validate(properties[i].GetRelationalTypeMapping(), value, columns[i]);
-                row[i] = value ?? DBNull.Value;
+                var mapping = properties[i].GetRelationalTypeMapping();
+                ClickHouseWriteValidation.Validate(mapping, value, columns[i]);
+                row[i] = ClickHouseComponentConversion.ConvertToProvider(mapping, value) ?? DBNull.Value;
             }
             return row;
         });

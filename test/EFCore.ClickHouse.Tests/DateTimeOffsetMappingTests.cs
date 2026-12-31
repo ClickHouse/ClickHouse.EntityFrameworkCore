@@ -2,6 +2,8 @@ using ClickHouse.EntityFrameworkCore.Extensions;
 using ClickHouse.EntityFrameworkCore.Storage.Internal.Mapping;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
+using Microsoft.EntityFrameworkCore.Migrations;
+using Microsoft.EntityFrameworkCore.Migrations.Operations;
 using Microsoft.EntityFrameworkCore.Storage;
 using Xunit;
 
@@ -442,6 +444,26 @@ public class DateTimeOffsetMappingTests(DateTimeOffsetMappingFixture fixture) : 
         Assert.Equal(last, row.NanosecondTuple.Item1);
     }
 
+    /// <summary>
+    /// EF Core gives <c>default(DateTimeOffset)</c>, year 1, as the default value of a new required column.
+    /// </summary>
+    [Theory]
+    [InlineData("DateTime64(7, 'UTC')", " DEFAULT toDateTime64('0001-01-01 00:00:00.0000000', 7, 'UTC')")]
+    [InlineData("DateTime64(9, 'UTC')", "")]
+    [InlineData("DateTime('UTC')", "")]
+    public void Migration_adds_a_required_column(string columnType, string expectedDefault)
+    {
+        using var ctx = new DateTimeOffsetModelDbContext(_ => { });
+        var operation = new AddColumnOperation
+        {
+            Table = "events", Name = "At", ClrType = typeof(DateTimeOffset), ColumnType = columnType, DefaultValue = default(DateTimeOffset)
+        };
+
+        var command = Assert.Single(ctx.GetService<IMigrationsSqlGenerator>().Generate([operation]));
+
+        Assert.Equal($"ALTER TABLE `events` ADD COLUMN `At` {columnType}{expectedDefault};", command.CommandText.Trim());
+    }
+
     // --- refused timezones --------------------------------------------------
 
     [Theory]
@@ -478,6 +500,9 @@ public class DateTimeOffsetMappingTests(DateTimeOffsetMappingFixture fixture) : 
     [InlineData(typeof(Dictionary<string, DateTimeOffset>), "Map(String, DateTime64(6, 'Asia/Tokyo'))")]
     [InlineData(typeof(Tuple<DateTimeOffset, DateTimeOffset>), "Tuple(DateTime64(6, 'UTC'), DateTime64(6, 'Asia/Tokyo'))")]
     [InlineData(typeof((int, DateTimeOffset?)), "Tuple(Int32, Nullable(DateTime64(6, 'Asia/Tokyo')))")]
+    [InlineData(typeof((DateTimeOffset, int)[]), "Array(Tuple(at DateTime64(6, 'Asia/Tokyo'), n Int32))")]
+    [InlineData(typeof(IDictionary<string, DateTimeOffset>), "Map(String, DateTime64(6, 'Asia/Tokyo'))")]
+    [InlineData(typeof(IReadOnlyDictionary<string, DateTimeOffset>), "Map(String, DateTime64(6, 'Asia/Tokyo'))")]
     [InlineData(typeof(Dictionary<string, Tuple<int, DateTimeOffset[]>>), "Map(String, Tuple(Int32, Array(DateTime64(6, 'Asia/Tokyo'))))")]
     public void Other_timezone_is_refused_inside_a_composite(Type clrType, string columnType)
     {

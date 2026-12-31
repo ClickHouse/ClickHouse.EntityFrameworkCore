@@ -39,6 +39,7 @@ public class ConvertedCompositeEntity
     public CompositeColour[] Colours { get; set; } = [];
     public Tuple<CompositeColour, int> ColourTuple { get; set; } = null!;
     public Dictionary<string, CompositeColour> ColourByName { get; set; } = [];
+    public List<CompositeColour> ColourNumbers { get; set; } = [];
     public Dictionary<string, List<int>> Buckets { get; set; } = [];
     public List<List<int>> Nested { get; set; } = [];
     public string[] Tags { get; set; } = [];
@@ -67,9 +68,10 @@ public class CompositeElementDbContext(string connectionString) : DbContext
             e.Property(x => x.Colours).HasColumnType($"Array({colour})");
             e.Property(x => x.ColourTuple).HasColumnType($"Tuple({colour}, Int32)");
             e.Property(x => x.ColourByName).HasColumnType($"Map(String, {colour})");
+            e.Property(x => x.ColourNumbers).HasColumnType("Array(Int32)");
             // A converter that changes the value and keeps the CLR type.
             e.PrimitiveCollection(x => x.Tags)
-                .ElementType(el => el.HasConversion(new ValueConverter<string, string>(v => v, v => v + "!")));
+                .ElementType(el => el.HasConversion(new ValueConverter<string, string>(v => v + "?", v => v + "!")));
         });
     }
 }
@@ -89,7 +91,7 @@ public class CompositeElementConversionFixture : IAsyncLifetime
 }
 
 /// <summary>
-/// The provider applies the read conversion of each component of an <c>Array</c>, <c>Map</c> or
+/// The provider applies the conversions of each component of an <c>Array</c>, <c>Map</c> or
 /// <c>Tuple</c>.
 /// </summary>
 public class CompositeElementConversionTests(CompositeElementConversionFixture fixture)
@@ -147,30 +149,59 @@ public class CompositeElementConversionTests(CompositeElementConversionFixture f
     }
 
     /// <summary>
-    /// The test inserts the row with SQL, because <c>SaveChanges</c> does not apply value converters (#54).
+    /// The number of each enum label in the column is not the number of the enum member, so a write without
+    /// the value converter stores a different label.
     /// </summary>
     [Fact]
-    public async Task Components_with_a_value_converter_are_converted_on_read()
+    public async Task Components_with_a_value_converter_are_converted_on_write_and_read()
     {
+        ConvertedCompositeEntity NewRow(long id) => new()
+        {
+            Id = id,
+            Colours = [CompositeColour.Red, CompositeColour.Blue],
+            ColourTuple = Tuple.Create(CompositeColour.Blue, 7),
+            ColourByName = new() { ["primary"] = CompositeColour.Green },
+            ColourNumbers = [CompositeColour.Red, CompositeColour.Blue],
+            Buckets = new() { ["low"] = [1, 2], ["high"] = [9] },
+            Nested = [[1, 2], [3]],
+            Tags = ["a", "b"],
+            Names = [["x"], []],
+            Ratios = new() { ["k"] = 1.5 },
+            Pair = Tuple.Create("p", 2.5)
+        };
+
         using var ctx = new CompositeElementDbContext(fixture.ConnectionString);
-        await ctx.Database.ExecuteSqlAsync(
-            $$"""
-            INSERT INTO converted_composites (Id, Colours, ColourTuple, ColourByName, Buckets, Nested, Tags, Names, Ratios, Pair)
-            SELECT 1, ['Red', 'Blue'], ('Blue', 7), map('primary', 'Green'), map('low', [1, 2], 'high', [9]), [[1, 2], [3]],
-                ['a', 'b'], [['x'], []], map('k', 1.5), ('p', 2.5)
-            """);
+        ctx.ConvertedEntities.Add(NewRow(1));
+        await ctx.SaveChangesAsync();
+        await ctx.BulkInsertAsync([NewRow(2)]);
+        ctx.ChangeTracker.Clear();
 
-        var row = await ctx.ConvertedEntities.SingleAsync(e => e.Id == 1);
+        var stored = await ctx.Database
+            .SqlQueryRaw<string>("SELECT toString((Colours, ColourTuple, ColourByName, ColourNumbers, Tags)) AS Value FROM converted_composites ORDER BY Id")
+            .ToListAsync();
+        const string expected = "(['Red','Blue'],('Blue',7),{'primary':'Green'},[0,2],['a?','b?'])";
+        Assert.Equal([expected, expected], stored);
 
-        Assert.Equal([CompositeColour.Red, CompositeColour.Blue], row.Colours);
-        Assert.Equal(Tuple.Create(CompositeColour.Blue, 7), row.ColourTuple);
-        Assert.Equal(CompositeColour.Green, row.ColourByName["primary"]);
-        Assert.Equal(new Dictionary<string, List<int>> { ["low"] = [1, 2], ["high"] = [9] }, row.Buckets);
-        Assert.Equal([[1, 2], [3]], row.Nested);
-        Assert.Equal(["a!", "b!"], row.Tags);
-        Assert.Equal([["x"], []], row.Names);
-        Assert.Equal(1.5, row.Ratios["k"]);
-        Assert.Equal(Tuple.Create("p", 2.5), row.Pair);
+        var rows = await ctx.ConvertedEntities.OrderBy(e => e.Id).ToListAsync();
+        Assert.Equal(2, rows.Count);
+        Assert.All(rows, row =>
+        {
+            var written = NewRow(row.Id);
+            Assert.Equal(written.Colours, row.Colours);
+            Assert.Equal(written.ColourTuple, row.ColourTuple);
+            Assert.Equal(written.ColourByName, row.ColourByName);
+            Assert.Equal(written.ColourNumbers, row.ColourNumbers);
+            Assert.Equal(written.Buckets, row.Buckets);
+            Assert.Equal(written.Nested, row.Nested);
+            Assert.Equal(["a?!", "b?!"], row.Tags);
+            Assert.Equal(written.Names, row.Names);
+            Assert.Equal(written.Ratios, row.Ratios);
+            Assert.Equal(written.Pair, row.Pair);
+        });
+
+        var blue = CompositeColour.Blue;
+        Assert.Equal(2, await ctx.ConvertedEntities.CountAsync(e => e.ColourNumbers.Contains(blue) && e.Colours.Contains(blue)));
+        Assert.Equal(0, await ctx.ConvertedEntities.CountAsync(e => e.ColourNumbers.Contains(CompositeColour.Green)));
     }
 
     [Theory]

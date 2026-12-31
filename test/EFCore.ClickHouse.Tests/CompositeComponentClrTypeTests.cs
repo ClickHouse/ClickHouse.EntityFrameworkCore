@@ -21,6 +21,7 @@ public class ComponentClrTypeEntity
     public DateOnly?[] Spaced { get; set; } = [];
     public ComponentColour?[] Labelled { get; set; } = [];
     public (ComponentColour, int) LabelledTuple { get; set; }
+    public (DateTimeOffset, int) Named { get; set; }
 }
 
 public class ComponentClrTypeDbContext(string connectionString) : DbContext
@@ -44,12 +45,15 @@ public class ComponentClrTypeDbContext(string connectionString) : DbContext
             e.Property(x => x.Spaced).HasColumnType("Array( Nullable ( Date32 ) )");
             e.Property(x => x.Labelled).HasColumnType($"Array(Nullable({LabelledEnum}))");
             e.Property(x => x.LabelledTuple).HasColumnType($"Tuple({LabelledEnum}, Int32)");
+            e.Property(x => x.Named).HasColumnType("Tuple(at DateTime64(6), `item count` Int32)");
         });
 }
 
 /// <summary>A component has the CLR type that the model has for it, not the default of its store type.</summary>
 public class CompositeComponentClrTypeTests
 {
+    private static readonly DateTimeOffset Instant = new(2026, 1, 15, 5, 0, 0, TimeSpan.Zero);
+
     [Fact]
     public async Task Components_have_the_clr_type_of_the_model()
     {
@@ -59,15 +63,21 @@ public class CompositeComponentClrTypeTests
         foreach (var property in ctx.Model.FindEntityType(typeof(ComponentClrTypeEntity))!.GetProperties())
             Assert.Equal(property.ClrType, property.GetRelationalTypeMapping().ClrType);
 
-        // The test inserts the row with SQL, because SaveChanges does not apply value converters (#54).
         await ctx.Database.EnsureCreatedAsync();
-        await ctx.Database.ExecuteSqlRawAsync(
-            """
-            INSERT INTO component_clr_types
-                (Id, Colours, Timestamps, TimestampsByName, TimestampTuple, Spaced, Labelled, LabelledTuple)
-            SELECT 1, ['Red', NULL], ['2026-01-15'], map('a', '2026-01-16'), ('2026-01-17', '2026-01-18'),
-                ['2026-02-01', NULL], ['Green', NULL], ('Green', 5)
-            """);
+        ctx.Entities.Add(new ComponentClrTypeEntity
+        {
+            Id = 1,
+            Colours = [ComponentColour.Red, null],
+            Timestamps = [new DateTime(2026, 1, 15)],
+            TimestampsByName = new() { ["a"] = new DateTime(2026, 1, 16) },
+            TimestampTuple = (new DateTime(2026, 1, 17), new DateOnly(2026, 1, 18)),
+            Spaced = [new DateOnly(2026, 2, 1), null],
+            Labelled = [ComponentColour.Green, null],
+            LabelledTuple = (ComponentColour.Green, 5),
+            Named = (Instant, 6)
+        });
+        await ctx.SaveChangesAsync();
+        ctx.ChangeTracker.Clear();
 
         var row = await ctx.Entities.SingleAsync();
 
@@ -78,5 +88,12 @@ public class CompositeComponentClrTypeTests
         Assert.Equal([new DateOnly(2026, 2, 1), null], row.Spaced);
         Assert.Equal([ComponentColour.Green, null], row.Labelled);
         Assert.Equal((ComponentColour.Green, 5), row.LabelledTuple);
+        Assert.Equal((Instant, 6), row.Named);
+
+        // The names of the Tuple items stay in the type of the column.
+        var type = await ctx.Database
+            .SqlQueryRaw<string>("SELECT type AS Value FROM system.columns WHERE database = currentDatabase() AND table = 'component_clr_types' AND name = 'Named'")
+            .SingleAsync();
+        Assert.Equal("Tuple(at DateTime64(6), `item count` Int32)", type);
     }
 }
