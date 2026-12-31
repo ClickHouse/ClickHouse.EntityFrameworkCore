@@ -381,20 +381,27 @@ public class DateTimeOffsetMappingTests(DateTimeOffsetMappingFixture fixture) : 
             Assert.Throws<InvalidOperationException>(() => mapping.GenerateSqlLiteral(first.AddTicks(-1)));
     }
 
-    /// <summary>The range and the parameter type come from the precision of the mapping.</summary>
     [Theory]
-    [InlineData("DateTime32('UTC')", null)]
-    [InlineData("LowCardinality(Nullable(DateTime))", null)]
-    [InlineData("SimpleAggregateFunction(max, DateTime64(9, 'UTC'))", 9)]
-    [InlineData("SimpleAggregateFunction(max, Nullable(DateTime))", null)]
-    public void Wrapped_store_type_and_alias_have_the_precision_of_the_value(string storeType, int? precision)
+    [InlineData("DateTime32('UTC')", null, "DateTime('UTC')")]
+    [InlineData("LowCardinality(Nullable(DateTime))", null, "Nullable(DateTime('UTC'))")]
+    [InlineData("SimpleAggregateFunction(max, DateTime64(9, 'UTC'))", 9, "DateTime64(9, 'UTC')")]
+    [InlineData("SimpleAggregateFunction(max, Nullable(DateTime))", null, "Nullable(DateTime('UTC'))")]
+    public void Wrapped_store_type_and_alias_have_the_precision_of_the_value(
+        string storeType, int? precision, string parameterType)
     {
-        using var ctx = CreateContext();
-        var mapping = ctx.GetService<IRelationalTypeMappingSource>().FindMapping(typeof(DateTimeOffset), storeType);
+        using var ctx = new DateTimeOffsetModelDbContext(b => b.Entity<DateTimeOffsetEntity>()
+            .Property(e => e.Nullable).HasColumnType(storeType));
+        var mapping = ctx.Model.FindEntityType(typeof(DateTimeOffsetEntity))!
+            .FindProperty(nameof(DateTimeOffsetEntity.Nullable))!.GetRelationalTypeMapping();
 
         Assert.IsType<ClickHouseDateTimeOffsetTypeMapping>(mapping);
         Assert.Equal(storeType, mapping.StoreType);
         Assert.Equal(precision, mapping.Precision);
+
+        var value = Value;
+        Assert.Contains(
+            $"{{value:{parameterType}}}",
+            ctx.Set<DateTimeOffsetEntity>().Where(e => e.Nullable == value).ToQueryString());
     }
 
     /// <summary>A type without a time of day is not a mapping for <see cref="DateTimeOffset"/>.</summary>

@@ -74,7 +74,9 @@ public class ClickHouseDateTimeOffsetTypeMapping : RelationalTypeMapping
         get
         {
             var utcType = Precision is { } precision ? $"DateTime64({precision}, 'UTC')" : "DateTime('UTC')";
-            return ClickHouseTypeMappingSource.IsNullableStoreType(StoreType) ? $"Nullable({utcType})" : utcType;
+
+            // Nullable can be inside LowCardinality or SimpleAggregateFunction.
+            return StoreType.Contains("Nullable", StringComparison.OrdinalIgnoreCase) ? $"Nullable({utcType})" : utcType;
         }
     }
 
