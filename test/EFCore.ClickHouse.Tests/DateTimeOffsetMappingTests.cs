@@ -381,6 +381,34 @@ public class DateTimeOffsetMappingTests(DateTimeOffsetMappingFixture fixture) : 
             Assert.Throws<InvalidOperationException>(() => mapping.GenerateSqlLiteral(first.AddTicks(-1)));
     }
 
+    /// <summary>The range and the parameter type come from the precision of the mapping.</summary>
+    [Theory]
+    [InlineData("DateTime32('UTC')", null)]
+    [InlineData("LowCardinality(Nullable(DateTime))", null)]
+    [InlineData("SimpleAggregateFunction(max, DateTime64(9, 'UTC'))", 9)]
+    [InlineData("SimpleAggregateFunction(max, Nullable(DateTime))", null)]
+    public void Wrapped_store_type_and_alias_have_the_precision_of_the_value(string storeType, int? precision)
+    {
+        using var ctx = CreateContext();
+        var mapping = ctx.GetService<IRelationalTypeMappingSource>().FindMapping(typeof(DateTimeOffset), storeType);
+
+        Assert.IsType<ClickHouseDateTimeOffsetTypeMapping>(mapping);
+        Assert.Equal(storeType, mapping.StoreType);
+        Assert.Equal(precision, mapping.Precision);
+    }
+
+    /// <summary>A type without a time of day is not a mapping for <see cref="DateTimeOffset"/>.</summary>
+    [Theory]
+    [InlineData(typeof(DateTimeOffset[]), "Array(Date)")]
+    [InlineData(typeof(Dictionary<string, DateTimeOffset>), "Map(String, Date32)")]
+    public void Component_without_a_time_is_not_mapped(Type clrType, string storeType)
+    {
+        using var ctx = CreateContext();
+        var mapping = ctx.GetService<IRelationalTypeMappingSource>().FindMapping(clrType, storeType);
+
+        Assert.NotEqual(clrType, mapping?.ClrType);
+    }
+
     [Theory]
     [InlineData(0)]
     [InlineData(7)]

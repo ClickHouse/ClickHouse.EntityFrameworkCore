@@ -380,7 +380,7 @@ public class ClickHouseTypeMappingSource : RelationalTypeMappingSource
     /// <c>DateTime</c> below have the CLR type <see cref="DateTime"/>. The timezone of the store type is
     /// checked in <c>ClickHouseModelValidator</c>, which knows the property.
     /// </summary>
-    private static RelationalTypeMapping? FindDateTimeOffsetMapping(in RelationalTypeMappingInfo mappingInfo)
+    private RelationalTypeMapping? FindDateTimeOffsetMapping(in RelationalTypeMappingInfo mappingInfo)
     {
         if (mappingInfo.ClrType != typeof(DateTimeOffset))
             return null;
@@ -395,8 +395,19 @@ public class ClickHouseTypeMappingSource : RelationalTypeMappingSource
         if (string.Equals(mappingInfo.StoreTypeNameBase, "DateTime64", StringComparison.OrdinalIgnoreCase))
             return new ClickHouseDateTimeOffsetTypeMapping(storeTypeName, mappingInfo.Precision ?? 3);
 
-        if (string.Equals(mappingInfo.StoreTypeNameBase, "DateTime", StringComparison.OrdinalIgnoreCase))
+        // DateTime32 is an alias of DateTime.
+        if (string.Equals(mappingInfo.StoreTypeNameBase, "DateTime", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(mappingInfo.StoreTypeNameBase, "DateTime32", StringComparison.OrdinalIgnoreCase))
+        {
             return new ClickHouseDateTimeOffsetTypeMapping(storeTypeName, precision: null);
+        }
+
+        // The value type is the last argument: SimpleAggregateFunction(max, DateTime64(6, 'UTC')).
+        if (TryUnwrapPrefix(storeTypeName, "SimpleAggregateFunction", out var arguments)
+            && FindMapping(typeof(DateTimeOffset), SplitTopLevel(arguments)[^1]) is ClickHouseDateTimeOffsetTypeMapping valueMapping)
+        {
+            return new ClickHouseDateTimeOffsetTypeMapping(storeTypeName, valueMapping.Precision);
+        }
 
         return null;
     }
@@ -569,6 +580,10 @@ public class ClickHouseTypeMappingSource : RelationalTypeMappingSource
         var mapping = FindMapping(clrType, storeType);
         if (mapping?.ClrType == clrType)
             return mapping;
+
+        // A DateTimeOffset needs a DateTime type: a Date does not hold the time.
+        if (clrType == typeof(DateTimeOffset))
+            return storeTypeMapping;
 
         // FindMapping(Type, string) can prefer the store type: it gives DateOnly for DateTime and Date32.
         if (FindMapping(clrType) is not { } clrTypeMapping)
