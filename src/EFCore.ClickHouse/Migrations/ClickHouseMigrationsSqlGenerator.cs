@@ -1,6 +1,7 @@
 using ClickHouse.EntityFrameworkCore.Infrastructure.Internal;
 using ClickHouse.EntityFrameworkCore.Metadata.Internal;
 using ClickHouse.EntityFrameworkCore.Migrations.Operations;
+using ClickHouse.EntityFrameworkCore.Storage.Internal.Mapping;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Metadata;
 using Microsoft.EntityFrameworkCore.Migrations;
@@ -172,7 +173,14 @@ public class ClickHouseMigrationsSqlGenerator : MigrationsSqlGenerator
             var typeMapping = (!string.IsNullOrEmpty(operation.ColumnType)
                 ? Dependencies.TypeMappingSource.FindMapping(operation.DefaultValue.GetType(), operation.ColumnType)
                 : null) ?? Dependencies.TypeMappingSource.FindMapping(operation.DefaultValue.GetType())!;
-            defaultValue = typeMapping.GenerateSqlLiteral(operation.DefaultValue);
+
+            // For a new required column, EF Core gives default(DateTimeOffset), which is year 1. When the
+            // store type does not hold it, ClickHouse uses the default value of the type, 1970-01-01.
+            if (typeMapping is not ClickHouseDateTimeOffsetTypeMapping { HoldsAllValues: false }
+                || !operation.DefaultValue.Equals(default(DateTimeOffset)))
+            {
+                defaultValue = typeMapping.GenerateSqlLiteral(operation.DefaultValue);
+            }
         }
 
         if (!string.IsNullOrWhiteSpace(defaultValue))

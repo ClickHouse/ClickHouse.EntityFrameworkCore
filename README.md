@@ -67,7 +67,7 @@ public class PageView
 | **Bool** | `Bool` | `bool` |
 | **Strings** | `String`, `FixedString(N)` | `string` |
 | **Enums** | `Enum8(...)`, `Enum16(...)` | `string` or C# `enum` |
-| **Date/time** | `Date`, `Date32`, `DateTime`, `DateTime64(P, 'TZ')` | `DateOnly`, `DateTime` |
+| **Date/time** | `Date`, `Date32`, `DateTime`, `DateTime64(P, 'TZ')` | `DateOnly`, `DateTime`, `DateTimeOffset` (see [below](#datetimeoffset)) |
 | **Time** | `Time`, `Time64(N)` | `TimeSpan` |
 | **UUID** | `UUID` | `Guid` |
 | **Network** | `IPv4`, `IPv6` | `IPAddress` |
@@ -81,6 +81,57 @@ public class PageView
 | **Wrappers** | `Nullable(T)`, `LowCardinality(T)` | Unwrapped automatically |
 
 Without `HasColumnType`, a nullable scalar value type inside an array, a `Dictionary` value or a tuple item maps to `Nullable(T)`: `int?[]` and `List<int?>` map to `Array(Nullable(Int32))`, `Dictionary<string, int?>` maps to `Map(String, Nullable(Int32))`, and `(int?, string)` maps to `Tuple(Nullable(Int32), String)`. A `Dictionary` key and a nullable tuple such as `(int, int)?` do not get `Nullable`, because ClickHouse does not allow a Nullable Map key or `Nullable(Tuple(...))`.
+
+### DateTimeOffset
+
+A `DateTimeOffset` property maps to `DateTime64(7, 'UTC')` by default:
+
+```csharp
+public class Reading
+{
+    public long Id { get; set; }
+    public DateTimeOffset RecordedAt { get; set; }   // DateTime64(7, 'UTC')
+}
+```
+
+**The offset is not stored.** ClickHouse stores an instant and has no type for an offset. The provider writes the correct instant for any offset, and a value comes back as the same instant with the offset `+00:00`. Filters and `OrderBy` compare instants, so these two values match the same row:
+
+```csharp
+var a = new DateTimeOffset(2026, 1, 15, 10, 0, 0, TimeSpan.FromHours(5));
+var b = new DateTimeOffset(2026, 1, 15,  5, 0, 0, TimeSpan.Zero);
+```
+
+To keep the offset, store it in a second column. To store the full value as text, use `HasConversion<string>()`; `HasColumnType("String")` alone is not sufficient, because it adds no converter. A column with a converter is read-only for now, because `SaveChanges` does not apply value converters ([#54](https://github.com/ClickHouse/ClickHouse.EntityFrameworkCore/issues/54)).
+
+**Column types.** The offset of the column must always be zero:
+
+| Column type | `DateTimeOffset` |
+|---|---|
+| `DateTime64(P, 'UTC')`, `DateTime('UTC')` | Supported |
+| `DateTime64(P, 'Fixed/UTC+00:00:00')`, `DateTime('Fixed/UTC+00:00:00')` | Supported |
+| `DateTime64(P)`, `DateTime` | Supported. The provider types the query parameter as `'UTC'`, so a filter does not depend on `session_timezone`. |
+| Any other timezone, for example `'Asia/Tokyo'`, `'Europe/London'`, `'Etc/UTC'` or `'Fixed/UTC+05:30:00'` | Not supported. EF Core throws an exception when it builds the model. |
+
+The same rule applies to a `DateTimeOffset` inside an `Array`, `Map` or `Tuple`. For a column with another timezone, the driver returns a local time without its offset, and a local time can be two instants when the clocks go back. For such a column, map the property as `DateTime`, or change the timezone of the column. This `ALTER` keeps the instants and does not write the data again. Use the precision that the column has:
+
+```sql
+ALTER TABLE readings MODIFY COLUMN RecordedAt DateTime64(6, 'UTC')
+```
+
+The provider knows only the column type in your model. If the model has `'UTC'` and the table has `'Asia/Tokyo'`, the values that you read are 9 hours off, and there is no error.
+
+**Precision.** Precision 7 is one .NET tick (100 ns), so a value keeps all its digits. A smaller precision drops the digits below it, in the column and in a value that you compare with it. Before 1970, driver 1.5.0 rounds up in the column, so a filter with the full value does not find the row:
+
+```csharp
+b.Property(e => e.RecordedAt).HasPrecision(3);                         // DateTime64(3, 'UTC')
+b.Property(e => e.RecordedAt).HasColumnType("DateTime64(3, 'UTC')");   // the same
+```
+
+**Range.** A precision of 7 or less holds all `DateTimeOffset` values. Other types hold fewer dates: precision 9 holds 1677 to 2262, precision 8 ends in 4892, and `DateTime` holds 1970 to 2106. For a value outside the range, `SaveChanges` and `BulkInsertAsync` throw an exception, also inside an `Array`, `Map` or `Tuple`. A constant in a query throws too, for example `e.CreatedAt <= DateTimeOffset.MaxValue` for a `DateTime` column. The provider does not check a query parameter, and the result then depends on the ClickHouse version: on 26.3 and older, a date after 2106 in a filter on a `DateTime` column becomes a different date.
+
+With a precision of 7 or less, `DateTimeOffset.MinValue` and `MaxValue` work as the open ends of a range filter on ClickHouse 26.7 and later. An older server reads a date outside 1900 to 2299 in a query as the nearest end of that range, so such a filter does not find a row that stores `MinValue` or `MaxValue`.
+
+`DateTimeOffset` members such as `.Year` and `.UtcDateTime` do not translate to SQL yet ([#55](https://github.com/ClickHouse/ClickHouse.EntityFrameworkCore/issues/55)).
 
 ## Current Status
 
@@ -278,7 +329,7 @@ Configure ClickHouse table engines, ordering, partitioning, and more via EF Core
 ```csharp
 modelBuilder.Entity<SensorReading>(b =>
 {
-    b.HasKey(e => e.Id);
+    b.HasKey(e => e.Id); // becomes ORDER BY (the ClickHouse primary key) when no explicit ORDER BY is set
     b.Property(e => e.Temperature).HasCodec("Delta, ZSTD");
     b.Property(e => e.Location).HasColumnComment("Installation site");
     b.HasIndex(e => e.Timestamp)
@@ -303,6 +354,8 @@ modelBuilder.Entity<SensorReading>(b =>
 **Engine settings:** `.WithSetting("index_granularity", "4096")` — any ClickHouse setting as a key-value pair
 
 **Default behavior:** If no engine is configured, the provider defaults to `MergeTree` with the EF primary key as `ORDER BY`.
+
+**Primary key vs sorting key:** In ClickHouse the `ORDER BY` (sorting key) *is* the primary key, so `HasKey` alone is sufficient: it becomes `ORDER BY`. Only use `.WithPrimaryKey(...)` when you need the primary index to differ from the sort order (for example a `SummingMergeTree`/`AggregatingMergeTree` rollup with a long `ORDER BY` but a narrow index). ClickHouse requires the primary key to be a prefix of the `ORDER BY` columns.
 
 ### Reading merged rows with `FINAL`
 

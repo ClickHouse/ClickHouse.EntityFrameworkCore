@@ -14,6 +14,9 @@ public class ClickHouseArrayTypeMapping : RelationalTypeMapping
     private static readonly MethodInfo GetValueMethod =
         typeof(DbDataReader).GetRuntimeMethod(nameof(DbDataReader.GetValue), [typeof(int)])!;
 
+    private static readonly MethodInfo ConvertArrayMethod =
+        typeof(ClickHouseArrayTypeMapping).GetMethod(nameof(ConvertArray), BindingFlags.Static | BindingFlags.NonPublic)!;
+
     public RelationalTypeMapping ElementMapping { get; }
 
     /// <summary>
@@ -26,8 +29,8 @@ public class ClickHouseArrayTypeMapping : RelationalTypeMapping
         : base(
             new RelationalTypeMappingParameters(
                 new CoreTypeMappingParameters(
-                    elementMapping.ClrType.MakeArrayType(),
-                    comparer: CreateArrayComparer(elementMapping.ClrType),
+                    ClickHouseNullableElementMapping.ComponentClrType(elementMapping).MakeArrayType(),
+                    comparer: CreateArrayComparer(ClickHouseNullableElementMapping.ComponentClrType(elementMapping)),
                     elementMapping: ExposableElementMapping(elementMapping)),
                 $"Array({elementMapping.StoreType})",
                 dbType: System.Data.DbType.Object))
@@ -81,7 +84,33 @@ public class ClickHouseArrayTypeMapping : RelationalTypeMapping
         // When there's a ValueConverter (e.g. List<T> ↔ T[]), the data reader must produce
         // the provider type (T[]). EF Core applies the converter afterward.
         var targetType = Converter?.ProviderClrType ?? ClrType;
-        return Expression.Convert(expression, targetType);
+
+        if (!ClickHouseComponentConversion.NeedsConversion(ElementMapping))
+            return Expression.Convert(expression, targetType);
+
+        var elementType = targetType.GetElementType()!;
+        return Expression.Call(
+            ConvertArrayMethod.MakeGenericMethod(elementType),
+            expression,
+            Expression.Constant(ClickHouseComponentConversion.CompileConverter(ElementMapping, elementType)),
+            Expression.Constant(ClickHouseComponentConversion.CanKeepTypedValue(ElementMapping)));
+    }
+
+    private static TElement[] ConvertArray<TElement>(
+        object value,
+        Func<object, TElement> convertElement,
+        bool canKeepTypedValue)
+    {
+        // Not `value is TElement[]`: the runtime also accepts uint[] as int[].
+        if (canKeepTypedValue && value.GetType() == typeof(TElement[]))
+            return (TElement[])value;
+
+        var source = (Array)value;
+        var result = new TElement[source.Length];
+        for (var i = 0; i < source.Length; i++)
+            result[i] = ClickHouseComponentConversion.Convert(source.GetValue(i), convertElement);
+
+        return result;
     }
 
     protected override string GenerateNonNullSqlLiteral(object value)

@@ -14,9 +14,9 @@ public class ClickHouseTupleTypeMapping : RelationalTypeMapping
         typeof(DbDataReader).GetRuntimeMethod(nameof(DbDataReader.GetValue), [typeof(int)])!;
 
     private static readonly MethodInfo ConvertMethod =
-        typeof(ClickHouseTupleTypeMapping).GetMethod(nameof(ConvertToValueTuple), BindingFlags.Static | BindingFlags.NonPublic)!;
+        typeof(ClickHouseTupleTypeMapping).GetMethod(nameof(ConvertTuple), BindingFlags.Static | BindingFlags.NonPublic)!;
 
-    // Cache compiled constructors per ValueTuple type to avoid Activator.CreateInstance per row
+    // Cache compiled constructors per tuple type to avoid Activator.CreateInstance per row
     private static readonly ConcurrentDictionary<Type, Delegate> ConstructorCache = new();
 
     public IReadOnlyList<RelationalTypeMapping> ElementMappings { get; }
@@ -25,7 +25,9 @@ public class ClickHouseTupleTypeMapping : RelationalTypeMapping
         : base(
             new RelationalTypeMappingParameters(
                 new CoreTypeMappingParameters(
-                    MakeTupleType(elementMappings.Select(m => m.ClrType).ToArray(), useValueTuple)),
+                    MakeTupleType(
+                        elementMappings.Select(ClickHouseNullableElementMapping.ComponentClrType).ToArray(),
+                        useValueTuple)),
                 FormatStoreType(elementMappings),
                 dbType: System.Data.DbType.Object))
     {
@@ -48,26 +50,31 @@ public class ClickHouseTupleTypeMapping : RelationalTypeMapping
 
     public override Expression CustomizeDataReaderExpression(Expression expression)
     {
-        // The driver returns System.Tuple<>, but C# value tuples are ValueTuple<>.
-        // Use a conversion helper that handles both cases.
-        if (ClrType.IsValueType)
-            return Expression.Call(ConvertMethod.MakeGenericMethod(ClrType), expression);
+        if (!ClickHouseComponentConversion.NeedsConversion(this))
+            return Expression.Convert(expression, ClrType);
 
-        return Expression.Convert(expression, ClrType);
+        var convertItems = ElementMappings
+            .Select(m => (Func<object, object?>)ClickHouseComponentConversion.CompileConverter(m, typeof(object)))
+            .ToArray();
+
+        return Expression.Call(
+            ConvertMethod.MakeGenericMethod(ClrType),
+            expression,
+            Expression.Constant(convertItems),
+            Expression.Constant(ClickHouseComponentConversion.CanKeepTypedValue(this)));
     }
 
-    // Converts the driver's Tuple<> to ValueTuple<> (or passes through if already correct type)
-    private static T ConvertToValueTuple<T>(object value) where T : struct
+    // Converts the driver's Tuple<> to a ValueTuple<>, or to a Tuple<> with other item types.
+    private static T ConvertTuple<T>(object value, Func<object, object?>[] convertItems, bool canKeepTypedValue)
     {
-        if (value is T t)
-            return t;
+        if (canKeepTypedValue && value is T typedValue)
+            return typedValue;
 
-        // Driver returns System.Tuple<>, need to create ValueTuple<> from its elements
         if (value is ITuple tuple)
         {
-            var args = new object?[tuple.Length];
-            for (var i = 0; i < tuple.Length; i++)
-                args[i] = tuple[i];
+            var args = new object?[convertItems.Length];
+            for (var i = 0; i < args.Length; i++)
+                args[i] = tuple[i] is null or DBNull ? null : convertItems[i](tuple[i]!);
 
             var factory = ConstructorCache.GetOrAdd(typeof(T), static type =>
             {

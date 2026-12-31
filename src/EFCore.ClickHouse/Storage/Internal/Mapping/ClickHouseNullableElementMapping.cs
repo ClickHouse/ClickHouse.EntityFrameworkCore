@@ -32,6 +32,16 @@ public sealed class ClickHouseNullableElementMapping : RelationalTypeMapping
 {
     public RelationalTypeMapping Inner { get; }
 
+    /// <summary>
+    /// The CLR type that a component with this mapping has in a composite. For a nullable element with a
+    /// value converter, such as an enum, this is not <see cref="RelationalTypeMapping.ClrType"/>: EF Core
+    /// takes that type from the converter, which has the type <c>T</c> and not <c>Nullable&lt;T&gt;</c>.
+    /// </summary>
+    internal static Type ComponentClrType(RelationalTypeMapping mapping)
+        => mapping is ClickHouseNullableElementMapping && Nullable.GetUnderlyingType(mapping.ClrType) is null
+            ? typeof(Nullable<>).MakeGenericType(mapping.ClrType)
+            : mapping.ClrType;
+
     public ClickHouseNullableElementMapping(RelationalTypeMapping inner)
         : base(BuildParameters(inner))
     {
