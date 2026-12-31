@@ -80,6 +80,8 @@ public class PageView
 | **Geographic** | `Point`, `Ring`, `LineString`, `Polygon`, `MultiLineString`, `MultiPolygon`, `Geometry` | `Tuple<double,double>` and arrays thereof; `object` for Geometry |
 | **Wrappers** | `Nullable(T)`, `LowCardinality(T)` | Unwrapped automatically |
 
+Without `HasColumnType`, a nullable scalar value type inside an array, a `Dictionary` value or a tuple item maps to `Nullable(T)`: `int?[]` and `List<int?>` map to `Array(Nullable(Int32))`, `Dictionary<string, int?>` maps to `Map(String, Nullable(Int32))`, and `(int?, string)` maps to `Tuple(Nullable(Int32), String)`. A `Dictionary` key and a nullable tuple such as `(int, int)?` do not get `Nullable`, because ClickHouse does not allow a Nullable Map key or `Nullable(Tuple(...))`.
+
 ### DateTimeOffset
 
 A `DateTimeOffset` property maps to `DateTime64(7, 'UTC')` by default:
@@ -194,9 +196,13 @@ This provider is in active development. It supports **LINQ queries**, **inserts*
 
 `Where`, `OrderBy`, `Take`, `Skip`, `Select`, `First`, `Single`, `Any`, `Count`, `Distinct`, `AsNoTracking`
 
+`Contains` over a captured collection (`Where(x => ids.Contains(x.Id))`) sends the whole collection as one `Array(T)` parameter: ``x.Id IN {ids:Array(Int64)}``. With one parameter for each element, ClickHouse refuses a request with more than 1,000 fields (`http_max_fields`), so a list of about 1,000 values fails. The array has the store type of the column. Any `IEnumerable<T>` works, and a null collection matches no rows, as in EF Core. The provider sends one parameter for each element for a nullable column, for an element type with a value converter (for example an enum), and for element types that the driver does not format inside an array, such as `TimeSpan`. To get one parameter for each element, use `EF.MultipleParameters(ids)` for one query or `UseParameterizedCollectionMode(ParameterTranslationMode.MultipleParameters)` for all queries; `EF.Constant(ids)` writes the values into the SQL. One parameter value can have at most `http_max_field_value_size` bytes (128 KiB by default), and the driver sends parameters URL-encoded in the URL, so a comma counts as 3 bytes. That is about 10,000 `Int64` values of 10 digits, 5,900 of 19 digits, or 2,900 GUIDs. A longer list fails with `HTML Form Exception: Field value too long`. To raise the limit, set `http_max_field_value_size` in the `default` profile of the server configuration and restart the server; the setting has no effect in the connection string. Add `UseFormDataParameters=true` to the connection string too, so that the driver sends the parameters in the request body: in the URL, `http_max_uri_size` (1 MiB by default) also applies.
+
 ### Joins
 
 `Join` (INNER JOIN), `GroupJoin` + `SelectMany` + `DefaultIfEmpty` (LEFT JOIN), `SelectMany` (CROSS JOIN), and self-joins. Joining a local sequence (`int[]`, `string[]`, `byte[]`) also works, as does `Contains` against a local collection (`T[]`, `List<T>`, and the `ICollection`/`IList`/`IReadOnlyList` interfaces), which becomes an `IN` predicate.
+
+`Include` / `ThenInclude` load reference and collection navigations, over more than one level.
 
 ClickHouse returns column defaults (`0`, `""`) instead of `NULL` for unmatched LEFT JOIN rows unless `join_use_nulls=1` is set. The provider adds this setting to each statement that it sends, so LEFT JOIN gives the .NET semantics you expect. It does not change the settings of a `ClickHouseConnection` or `ClickHouseDataSource` that you give to `UseClickHouse`, so a command that you create yourself on that connection does not get the setting. If the connection settings already set `join_use_nulls`, the provider keeps that value. To opt out, use `DisableJoinNullSemantics()`:
 
@@ -406,6 +412,26 @@ modelBuilder.Entity<SensorReading>(b =>
 
 **Primary key vs sorting key:** In ClickHouse the `ORDER BY` (sorting key) *is* the primary key, so `HasKey` alone is sufficient — it becomes `ORDER BY`. Only use `.WithPrimaryKey(...)` when you need the primary index to differ from the sort order (e.g. a `SummingMergeTree`/`AggregatingMergeTree` rollup with a long `ORDER BY` but a narrow index). ClickHouse requires the primary key to be a prefix of the `ORDER BY` columns.
 
+### Reading merged rows with `FINAL`
+
+ClickHouse merges the rows of `ReplacingMergeTree`, `CollapsingMergeTree` and the other merging engines in the background, at a time that you cannot control. Until a merge occurs, a query can return more than one row for the same sorting key. Call `Final()` on a `DbSet` to add the [`FINAL` modifier](https://clickhouse.com/docs/sql-reference/statements/select/from#final-modifier) to its table in the query. ClickHouse then applies the merge logic of the table engine at query time, for example one row for each sorting key of a `ReplacingMergeTree` table:
+
+```csharp
+var readings = await context.SensorReadings
+    .Final()
+    .Where(r => r.Location == "Lab 1")
+    .ToListAsync();
+```
+
+```sql
+SELECT ... FROM `sensor_readings` AS `s` FINAL WHERE `s`.`Location` = 'Lab 1'
+```
+
+- `FINAL` applies to all tables of the entity type (TPT, TPC and entity splitting), but not to other entity types in the query. Navigations, `Include` and owned types in other tables read their tables without `FINAL`. Call `Final()` on each `DbSet` that needs it, for example on the two sides of a join. `Final()` also works in subqueries and in query filters.
+- To apply `FINAL` to all tables that support it, set the ClickHouse `final` setting, for example with `set_final=1` in the connection string.
+- ClickHouse rejects `FINAL` on engines that do not merge rows, for example `MergeTree` (the provider default), `Log` and `Memory`, with the `ILLEGAL_FINAL` error. On a view that is not materialized, ClickHouse accepts `FINAL` but ignores it.
+- Queries with `FINAL` can be slower than queries without it.
+
 ### Replication and Clusters
 
 Each MergeTree family engine builder has `.WithReplication()`. It changes the engine to its Replicated variant, for example `ReplacingMergeTree` to `ReplicatedReplacingMergeTree`. Rows that you write to one replica are then copied to the other replicas of the shard.
@@ -497,8 +523,10 @@ dotnet ef database update
 - Server-generated values — identity columns, `RETURNING`, computed defaults read back after insert
 - Reverse engineering / scaffolding (`dotnet ef dbcontext scaffold`)
 - Owned entities mapped to JSON (`.ToJson()`)
-- Queries that EF Core lowers to `CROSS APPLY` / `OUTER APPLY`, which ClickHouse has no equivalent for. This covers correlated `SelectMany` that selects the outer element or entity, `Take` inside a collection projection, and correlated collections over a `UNION` source.
+- Queries that EF Core lowers to `CROSS APPLY` / `OUTER APPLY`, which ClickHouse has no equivalent for. This covers correlated `SelectMany` that selects the outer element or entity, and `Take` inside a collection projection.
 - Set operations after a client projection (for example `Union(...).FirstOrDefault()` on a client-evaluated shape)
+- `Any(r => r == null)` over an `Array(Array(T))` column. EF Core rewrites the predicate to `Contains(null)` before the provider gets the query, and this rewrite fails with an `ArgumentException`. The predicate is always false, because an element of a nested array is never NULL.
+- Ordering by a correlated subquery (for example `OrderBy(c => c.Orders.FirstOrDefault().OrderDate)`), because ClickHouse does not support correlated subqueries in `ORDER BY`
 
 ## Building
 

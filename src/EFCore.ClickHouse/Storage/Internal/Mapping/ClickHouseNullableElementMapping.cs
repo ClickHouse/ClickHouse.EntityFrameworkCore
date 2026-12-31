@@ -26,8 +26,8 @@ namespace ClickHouse.EntityFrameworkCore.Storage.Internal.Mapping;
 /// </para>
 /// <para>
 /// This wrapper exists for that single purpose: report <c>Nullable&lt;T&gt;</c> as the CLR
-/// type while delegating every other concern (data-reader method, SQL literal generation,
-/// type facets) to the inner scalar mapping. Reference-type elements don't need it — their
+/// type while delegating every other concern (data-reader method, read conversion, SQL literal
+/// generation, type facets) to the inner scalar mapping. Reference-type elements don't need it — their
 /// runtime type is identical with or without the C# nullable-reference annotation —
 /// and neither does <c>LowCardinality(T)</c> alone (storage-only encoding, same CLR type).
 /// </para>
@@ -89,8 +89,10 @@ public sealed class ClickHouseNullableElementMapping : RelationalTypeMapping
                 valueGeneratorFactory: null,
                 elementMapping: inner.ElementTypeMapping,
                 jsonValueReaderWriter: inner.JsonValueReaderWriter),
-            FormatStoreType(inner.StoreType),
-            inner.StoreTypePostfix,
+            BuildStoreType(inner.StoreType),
+            // The store type is the full name with the facets of the inner mapping. With a postfix,
+            // EF Core builds the name again from the facets: Nullable(18,2) for Decimal(18,2).
+            StoreTypePostfix.None,
             inner.DbType,
             inner.IsUnicode,
             inner.Size,
@@ -100,16 +102,13 @@ public sealed class ClickHouseNullableElementMapping : RelationalTypeMapping
     }
 
     /// <summary>
-    /// Adds the <c>Nullable(...)</c> wrapper unless the inner store type already carries one.
+    /// The inner mapping of an element that is written as <c>Nullable(T)</c> or
+    /// <c>LowCardinality(Nullable(T))</c> keeps that text as its store type, because
+    /// <c>FindMapping</c> keeps an explicit store type. ClickHouse refuses a second
+    /// <c>Nullable(...)</c> around it (code 43), so use the inner store type as it is.
     /// </summary>
-    /// <remarks>
-    /// The inner mapping is resolved from the component store type, which still holds the
-    /// <c>Nullable(...)</c> text, and <c>PreserveExplicitStoreType</c> keeps that text verbatim.
-    /// Wrapping it again would give <c>Nullable(Nullable(T))</c>, which ClickHouse rejects with
-    /// <c>Nested type Nullable(T) cannot be inside Nullable type</c>.
-    /// </remarks>
-    private static string FormatStoreType(string innerStoreType)
-        => ClickHouseStoreTypeName.IsNullable(innerStoreType)
+    private static string BuildStoreType(string innerStoreType)
+        => ClickHouseTypeMappingSource.IsNullableStoreType(innerStoreType)
             ? innerStoreType
             : $"Nullable({innerStoreType})";
 
@@ -118,9 +117,11 @@ public sealed class ClickHouseNullableElementMapping : RelationalTypeMapping
 
     public override MethodInfo GetDataReaderMethod() => Inner.GetDataReaderMethod();
 
-    // Delegate the read conversion as well, so a composite over Nullable(DateTime64) or
-    // Nullable(Date32) still converts each element. Callers handle the null case before this
-    // runs, so the inner non-nullable conversion is safe here.
+    /// <summary>
+    /// The value from the driver can have a different type than the element: <c>DateTime</c> for
+    /// <c>DateOnly</c>, or <c>Int64</c> for <c>e.Ids[0] + 1</c>. EF Core checks for NULL before it
+    /// calls this conversion.
+    /// </summary>
     public override Expression CustomizeDataReaderExpression(Expression expression)
         => Inner.CustomizeDataReaderExpression(expression);
 

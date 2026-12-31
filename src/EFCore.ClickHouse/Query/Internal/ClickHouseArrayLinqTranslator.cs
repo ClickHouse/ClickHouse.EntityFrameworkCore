@@ -2,6 +2,7 @@ using System.Linq.Expressions;
 using System.Reflection;
 using ClickHouse.EntityFrameworkCore.Query.Expressions.Internal;
 using ClickHouse.EntityFrameworkCore.Query.ExpressionTranslators.Internal;
+using ClickHouse.EntityFrameworkCore.Storage.Internal;
 using ClickHouse.EntityFrameworkCore.Storage.Internal.Mapping;
 using Microsoft.EntityFrameworkCore.Query;
 using Microsoft.EntityFrameworkCore.Query.SqlExpressions;
@@ -481,7 +482,10 @@ public class ClickHouseArrayLinqTranslator
         if (IsIdentityLambda(lambda))
         {
             translated = ascending
-                ? _arrayTranslator.TranslateSort(arraySql, keyLambda: null)
+                ? _arrayTranslator.TranslateSort(
+                    arraySql,
+                    keyLambda: null,
+                    keyCanBeNull: ElementCanBeNull(lambda.Parameters[0].Type, arrayMapping.ElementMapping))
                 : _arrayTranslator.TranslateReverseSort(arraySql, keyLambda: null);
             return true;
         }
@@ -490,11 +494,23 @@ public class ClickHouseArrayLinqTranslator
         if (arrayLambda is null)
             return false;
 
+        // A key of a type that can hold null gets the key that sorts NULL first. The nullability
+        // processor removes it when the SQL of the key cannot be NULL, for example for `t ?? "zz"`.
         translated = ascending
-            ? _arrayTranslator.TranslateSort(arraySql, arrayLambda)
+            ? _arrayTranslator.TranslateSort(arraySql, arrayLambda, keyCanBeNull: CanHoldNull(lambda.Body.Type))
             : _arrayTranslator.TranslateReverseSort(arraySql, arrayLambda);
         return true;
     }
+
+    private static bool CanHoldNull(Type type)
+        => !type.IsValueType || Nullable.GetUnderlyingType(type) is not null;
+
+    /// <summary>
+    /// An element of <c>Array(Nullable(T))</c> or <c>Array(LowCardinality(Nullable(T)))</c> can be NULL
+    /// when its CLR type can hold null.
+    /// </summary>
+    private static bool ElementCanBeNull(Type elementType, RelationalTypeMapping elementMapping)
+        => CanHoldNull(elementType) && ClickHouseTypeMappingSource.IsNullableStoreType(elementMapping.StoreType);
 
     private static bool IsIdentityLambda(LambdaExpression lambda)
         => lambda.Body is ParameterExpression p && p == lambda.Parameters[0];
@@ -584,10 +600,15 @@ public class ClickHouseArrayLinqTranslator
         RelationalTypeMapping elementMapping)
     {
         var parameter = lambda.Parameters[0];
+
+        // An element of Array(Nullable(T)) or Array(LowCardinality(Nullable(T))) can be NULL. The
+        // nullability processor then adds the null checks that give .NET semantics, for example
+        // `x <> 'a' OR x IS NULL` for `x != "a"`.
         var parameterRef = new ClickHouseArrayLambdaReferenceExpression(
             parameter.Name ?? "x",
             parameter.Type,
-            elementMapping);
+            elementMapping,
+            ElementCanBeNull(parameter.Type, elementMapping));
 
         var substitutedBody = new ParameterReplacingVisitor(parameter, parameterRef).Visit(lambda.Body);
         if (_visit(substitutedBody!) is not SqlExpression bodySql)
