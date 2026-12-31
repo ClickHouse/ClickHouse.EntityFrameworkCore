@@ -16,9 +16,8 @@ public class ClickHouseTupleTypeMapping : RelationalTypeMapping
     private static readonly MethodInfo ConvertMethod =
         typeof(ClickHouseTupleTypeMapping).GetMethod(nameof(ConvertTuple), BindingFlags.Static | BindingFlags.NonPublic)!;
 
-    // Cache the compiled constructor and its component types per tuple type, to avoid
-    // Activator.CreateInstance and reflection per row.
-    private static readonly ConcurrentDictionary<Type, (Delegate Factory, Type[] ComponentTypes)> ConstructorCache = new();
+    // Cache compiled constructors per tuple type to avoid Activator.CreateInstance per row
+    private static readonly ConcurrentDictionary<Type, Delegate> ConstructorCache = new();
 
     public IReadOnlyList<RelationalTypeMapping> ElementMappings { get; }
 
@@ -51,95 +50,53 @@ public class ClickHouseTupleTypeMapping : RelationalTypeMapping
 
     public override Expression CustomizeDataReaderExpression(Expression expression)
     {
-        // Two reasons to rebuild: the driver returns System.Tuple<> even where the CLR type is a
-        // ValueTuple<>, and a component whose CLR type differs from what the driver produces
-        // (DateTimeOffset and DateOnly both arrive as DateTime) cannot be cast in place.
-        var needsComponentConversion = ElementMappings.Any(ClickHouseComponentConversion.NeedsConversion);
-
-        if (!ClrType.IsValueType && !needsComponentConversion)
+        if (!ClickHouseComponentConversion.NeedsConversion(this))
             return Expression.Convert(expression, ClrType);
 
-        // Build the delegate array once and embed it as a constant. Expression.NewArrayInit would
-        // instead make the allocation part of the materializer, so every row read would allocate a
-        // fresh array of the same delegates — about 40 bytes per row on a two-component tuple.
-        var componentConverters = Expression.Constant(
-            ElementMappings.Select(ClickHouseComponentConversion.CreateComponentReader).ToArray(),
-            typeof(Func<object, object?>[]));
+        var convertItems = ElementMappings
+            .Select(m => (Func<object, object?>)ClickHouseComponentConversion.CompileConverter(m, typeof(object)))
+            .ToArray();
 
         return Expression.Call(
             ConvertMethod.MakeGenericMethod(ClrType),
             expression,
-            componentConverters,
-            Expression.Constant(ElementMappings.All(ClickHouseComponentConversion.CanPassThrough)));
+            Expression.Constant(convertItems),
+            Expression.Constant(ClickHouseComponentConversion.CanKeepTypedValue(this)));
     }
 
-    // Rebuilds the driver's tuple as T, converting each component. Handles both ValueTuple<> and
-    // System.Tuple<> targets, since both expose a constructor taking every component.
-    private static T ConvertTuple<T>(
-        object value,
-        Func<object, object?>[] convertComponents,
-        bool canPassThrough)
+    // Converts the driver's Tuple<> to a ValueTuple<>, or to a Tuple<> with other item types.
+    private static T ConvertTuple<T>(object value, Func<object, object?>[] convertItems, bool canKeepTypedValue)
     {
-        // A ValueTuple target never takes this path, because the driver returns System.Tuple<>.
-        // See ClickHouseComponentConversion.CanPassThrough for the component condition.
-        if (canPassThrough && value is T alreadyTyped)
-            return alreadyTyped;
+        if (canKeepTypedValue && value is T typedValue)
+            return typedValue;
 
-        if (value is not ITuple tuple)
-            throw new InvalidCastException($"Cannot convert {value.GetType()} to {typeof(T)}");
-
-        if (tuple.Length != convertComponents.Length)
-            throw new InvalidCastException(
-                $"Cannot convert {value.GetType()} to {typeof(T)}: the value has {tuple.Length} "
-                + $"components but the mapping expects {convertComponents.Length}.");
-
-        var (factory, componentTypes) = ConstructorCache.GetOrAdd(typeof(T), static type =>
+        if (value is ITuple tuple)
         {
-            var constructor = type.GetConstructors()[0];
-            var ctorParams = constructor.GetParameters();
-            var argsParam = Expression.Parameter(typeof(object[]), "args");
-            var bodyArgs = new Expression[ctorParams.Length];
+            var args = new object?[convertItems.Length];
+            for (var i = 0; i < args.Length; i++)
+                args[i] = tuple[i] is null or DBNull ? null : convertItems[i](tuple[i]!);
 
-            for (var j = 0; j < ctorParams.Length; j++)
+            var factory = ConstructorCache.GetOrAdd(typeof(T), static type =>
             {
-                bodyArgs[j] = Expression.Convert(
-                    Expression.ArrayIndex(argsParam, Expression.Constant(j)),
-                    ctorParams[j].ParameterType);
-            }
+                var ctorParams = type.GetConstructors()[0].GetParameters();
+                var argsParam = Expression.Parameter(typeof(object[]), "args");
+                var bodyArgs = new Expression[ctorParams.Length];
 
-            return (
-                (Delegate)Expression.Lambda<Func<object[], T>>(
-                    Expression.New(constructor, bodyArgs), argsParam).Compile(),
-                Array.ConvertAll(ctorParams, p => p.ParameterType));
-        });
-
-        var args = new object?[tuple.Length];
-        for (var i = 0; i < tuple.Length; i++)
-        {
-            var component = tuple[i];
-            if (component is null or DBNull)
-            {
-                // The array and map helpers substitute default(T) for a null component. A tuple slot
-                // cannot: the constructor takes it positionally, so a null on a non-nullable
-                // value-type slot would fail inside the compiled factory as a NullReferenceException.
-                // ClickHouse only returns NULL for a Nullable(...) slot, so reaching this means the
-                // column and the CLR tuple disagree — say so plainly.
-                if (componentTypes[i].IsValueType && Nullable.GetUnderlyingType(componentTypes[i]) is null)
+                for (var j = 0; j < ctorParams.Length; j++)
                 {
-                    throw new InvalidCastException(
-                        $"Cannot convert {value.GetType()} to {typeof(T)}: component {i} is NULL but "
-                        + $"'{componentTypes[i]}' is not nullable. Declare that tuple component as "
-                        + $"'{componentTypes[i]}?', or make the column non-nullable.");
+                    bodyArgs[j] = Expression.Convert(
+                        Expression.ArrayIndex(argsParam, Expression.Constant(j)),
+                        ctorParams[j].ParameterType);
                 }
 
-                args[i] = null;
-                continue;
-            }
+                var body = Expression.New(type.GetConstructors()[0], bodyArgs);
+                return Expression.Lambda<Func<object[], T>>(body, argsParam).Compile();
+            });
 
-            args[i] = convertComponents[i](component);
+            return ((Func<object[], T>)factory)(args!);
         }
 
-        return ((Func<object[], T>)factory)(args!);
+        throw new InvalidCastException($"Cannot convert {value.GetType()} to {typeof(T)}");
     }
 
     protected override string GenerateNonNullSqlLiteral(object value)

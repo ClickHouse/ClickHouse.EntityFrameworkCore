@@ -147,9 +147,6 @@ public class ClickHouseTypeMappingSource : RelationalTypeMappingSource
     // Matches a single-quoted string like 'UTC' or 'Asia/Tokyo'
     private static readonly Regex TimezoneRegex = new(@"'([^']+)'", RegexOptions.Compiled);
 
-    /// <summary>ClickHouse reads a bare <c>DateTime64</c> with no argument as precision 3.</summary>
-    private const int BareDateTime64Precision = 3;
-
     // One wrapper for each inner mapping. EF Core caches mappings by a key that holds the element
     // mapping by reference, so a new wrapper for each FindMapping(IElementType) call adds new
     // cache entries each time a model is built.
@@ -376,52 +373,28 @@ public class ClickHouseTypeMappingSource : RelationalTypeMappingSource
     }
 
     /// <summary>
-    /// Resolves <see cref="DateTimeOffset"/> properties. This runs before the
-    /// <c>DateTime64</c>/<c>DateTime</c> resolvers and before the store-type aliases, because those
-    /// all produce a <see cref="DateTime"/> CLR type. Without it, EF Core would find no mapping and
-    /// fall back to <c>DateTimeOffsetToStringConverter</c>, which silently makes a
-    /// <c>String</c> column (issue #53).
+    /// Resolves the mapping of a <see cref="DateTimeOffset"/>. The mappings of <c>DateTime64</c> and
+    /// <c>DateTime</c> below have the CLR type <see cref="DateTime"/>. The timezone of the store type is
+    /// checked in <c>ClickHouseModelValidator</c>, which knows the property.
     /// </summary>
     private static RelationalTypeMapping? FindDateTimeOffsetMapping(in RelationalTypeMappingInfo mappingInfo)
     {
         if (mappingInfo.ClrType != typeof(DateTimeOffset))
             return null;
 
-        var baseName = mappingInfo.StoreTypeNameBase;
-        var storeTypeName = mappingInfo.StoreTypeName;
-
-        // No store type configured — use the UTC-pinned default, but respect HasPrecision(n).
-        if (string.IsNullOrWhiteSpace(baseName) && string.IsNullOrWhiteSpace(storeTypeName))
+        if (mappingInfo.StoreTypeName is not { } storeTypeName)
         {
-            return mappingInfo.Precision is null
-                ? DateTimeOffsetMapping
-                : new ClickHouseDateTimeOffsetTypeMapping(
-                    mappingInfo.Precision,
-                    ClickHouseDateTimeOffsetTypeMapping.DefaultTimezone);
+            return mappingInfo.Precision is { } precision
+                ? new ClickHouseDateTimeOffsetTypeMapping(precision)
+                : DateTimeOffsetMapping;
         }
 
-        if (string.Equals(baseName, "DateTime64", StringComparison.OrdinalIgnoreCase))
-        {
-            // A bare DateTime64 with no argument is precision 3 in ClickHouse, which is what
-            // FindDateTime64Mapping assumes as well. Our own default of 7 applies only when the
-            // model configures no store type at all.
-            return new ClickHouseDateTimeOffsetTypeMapping(
-                mappingInfo.Precision ?? BareDateTime64Precision,
-                storeTypeName is null ? null : ExtractTimezone(storeTypeName));
-        }
+        if (string.Equals(mappingInfo.StoreTypeNameBase, "DateTime64", StringComparison.OrdinalIgnoreCase))
+            return new ClickHouseDateTimeOffsetTypeMapping(storeTypeName, mappingInfo.Precision ?? 3);
 
-        if (string.Equals(baseName, "DateTime", StringComparison.OrdinalIgnoreCase))
-        {
-            return new ClickHouseDateTimeOffsetTypeMapping(
-                precision: null,
-                storeTypeName is null ? null : ExtractTimezone(storeTypeName));
-        }
+        if (string.Equals(mappingInfo.StoreTypeNameBase, "DateTime", StringComparison.OrdinalIgnoreCase))
+            return new ClickHouseDateTimeOffsetTypeMapping(storeTypeName, precision: null);
 
-        // Any other explicit store type falls through to the resolvers below, which key off the
-        // store type rather than the CLR type. Pointing a DateTimeOffset property at an unrelated
-        // store type such as String therefore gives that store type's mapping with no converter,
-        // and the CLR type will not agree with the property. Use HasConversion<string>() to store
-        // the value as text.
         return null;
     }
 
@@ -435,7 +408,7 @@ public class ClickHouseTypeMappingSource : RelationalTypeMappingSource
         if (storeTypeName is null || !storeTypeName.Contains('('))
             return null;
 
-        var precision = mappingInfo.Precision ?? BareDateTime64Precision;
+        var precision = mappingInfo.Precision ?? 3;
         var timezone = ExtractTimezone(storeTypeName);
         return new ClickHouseDateTime64TypeMapping(precision, timezone);
     }
@@ -476,7 +449,8 @@ public class ClickHouseTypeMappingSource : RelationalTypeMappingSource
     private RelationalTypeMapping? FindArrayMapping(in RelationalTypeMappingInfo mappingInfo)
     {
         RelationalTypeMapping? elementMapping = null;
-        var elementClrTypeHint = GetCollectionElementType(mappingInfo.ClrType);
+        var clrType = mappingInfo.ClrType;
+        var elementClrType = GetCollectionElementType(clrType);
 
         // Resolve element mapping from store type: Array(X). When the user wrote
         // HasColumnType("Array(...)"), prefer parsing the inner type from the store
@@ -492,15 +466,12 @@ public class ClickHouseTypeMappingSource : RelationalTypeMappingSource
             if (innerType is null)
                 return null;
 
-            elementMapping = FindComponentMapping(innerType, elementClrTypeHint);
+            elementMapping = FindComponentMapping(innerType, elementClrType);
         }
 
         // Fall back to the pre-resolved element type mapping from EF Core (used by
         // ValuesExpression postprocessing for primitive collection parameters).
         elementMapping ??= mappingInfo.ElementTypeMapping as RelationalTypeMapping;
-
-        var clrType = mappingInfo.ClrType;
-        var elementClrType = elementClrTypeHint;
 
         // Resolve element mapping from CLR type if not already resolved
         if (elementMapping is null && elementClrType is not null)
@@ -547,32 +518,21 @@ public class ClickHouseTypeMappingSource : RelationalTypeMappingSource
     /// <para>
     /// EF Core's scalar nullability lives on <see cref="Microsoft.EntityFrameworkCore.Metadata.IProperty.IsNullable"/>,
     /// which is why <see cref="ParseStoreTypeName"/> strips <c>Nullable(...)</c> and
-    /// <c>FindMapping</c> returns the unwrapped scalar mapping. That is correct for a scalar column,
-    /// where the property annotation carries nullability separately, but a composite needs the
-    /// element nullability in the element mapping's CLR type.
-    /// <para>
-    /// Note that EF Core does model this for a primitive collection, on
-    /// <see cref="Microsoft.EntityFrameworkCore.Metadata.IReadOnlyElementType.IsNullable"/>, which this
-    /// resolver does not yet consult. It has no equivalent for a <c>Map</c> value or one <c>Tuple</c>
-    /// position, so the store type stays the only channel for those.
-    /// </para>
+    /// <c>FindMapping</c> returns the unwrapped scalar mapping — correct for scalar columns
+    /// where the property/column annotation carries the nullability separately, but
+    /// insufficient for composites whose element nullability has no annotation channel.
     /// </para>
     /// </summary>
-    /// <param name="clrTypeHint">
-    /// The component's CLR type, where the model supplies one. Several CLR types share a single
-    /// ClickHouse store type — <c>DateTime64</c> serves both <see cref="DateTime"/> and
-    /// <see cref="DateTimeOffset"/>, and <c>Date32</c> serves both <see cref="DateTime"/> and
-    /// <see cref="DateOnly"/> — so resolving from the store type alone would always pick the
-    /// default CLR type and give the composite the wrong element type.
+    /// <param name="innerStoreType">The store type of the component.</param>
+    /// <param name="componentClrType">
+    /// The CLR type of the component in the model, if it is known. A store type can have more than one
+    /// CLR type: <c>DateTime64</c> is <see cref="DateTime"/> or <see cref="DateTimeOffset"/>.
     /// </param>
-    private RelationalTypeMapping? FindComponentMapping(string innerStoreType, Type? clrTypeHint = null)
+    private RelationalTypeMapping? FindComponentMapping(string innerStoreType, Type? componentClrType = null)
     {
-        // Element nullability rides on the store type, so strip Nullable<> from the hint and let
-        // the wrapper below re-apply it.
-        var hint = clrTypeHint is null ? null : Nullable.GetUnderlyingType(clrTypeHint) ?? clrTypeHint;
-
-        var inner = hint is null ? FindMapping(innerStoreType) : FindComponentMappingForHint(hint, innerStoreType);
-
+        var inner = componentClrType is null
+            ? FindMapping(innerStoreType)
+            : FindMappingForClrType(innerStoreType, Nullable.GetUnderlyingType(componentClrType) ?? componentClrType);
         if (inner is null)
             return null;
 
@@ -589,39 +549,23 @@ public class ClickHouseTypeMappingSource : RelationalTypeMappingSource
     }
 
     /// <summary>
-    /// Resolves a component mapping for an explicit store type, for a component whose CLR type the
-    /// model states.
+    /// Resolves a store type to a mapping that has the CLR type <paramref name="clrType"/>.
+    /// <c>FindMapping(Type, string)</c> can return a mapping with the default CLR type of the store type,
+    /// for example <see cref="DateOnly"/> for <c>Date32</c> when <paramref name="clrType"/> is
+    /// <see cref="DateTime"/>. The result is then the mapping of the CLR type, with the given store type.
     /// </summary>
-    /// <remarks>
-    /// Asking for the store type and the CLR type together is not enough on its own. A resolver
-    /// keyed on the store type may answer with its own default CLR type and ignore the one asked
-    /// for — <c>Date32</c> answers <see cref="DateOnly"/> whether or not the property is a
-    /// <see cref="DateTime"/>. The composite would then be built from the wrong element type, and
-    /// the query would fail to compile with a coercion error naming a type the user never wrote.
-    /// So the answer is checked, and a mapping that did not honour the request is not used.
-    /// </remarks>
-    private RelationalTypeMapping? FindComponentMappingForHint(Type hint, string innerStoreType)
+    private RelationalTypeMapping? FindMappingForClrType(string storeType, Type clrType)
     {
-        var withHint = FindMapping(hint, innerStoreType);
-        if (withHint is not null && withHint.ClrType == hint)
-            return withHint;
+        var mapping = FindMapping(clrType, storeType);
+        if (mapping?.ClrType == clrType)
+            return mapping;
 
-        // The store type did not yield the requested CLR type. Ask for the CLR type alone, then
-        // keep the store type the model asked for, which is what the column actually is.
-        var byClrType = FindMapping(hint);
-        if (byClrType is not null)
-        {
-            if (string.Equals(byClrType.StoreType, innerStoreType, StringComparison.Ordinal))
-                return byClrType;
+        if (FindMapping(clrType) is not { } clrTypeMapping)
+            return mapping ?? FindMapping(storeType);
 
-            RelationalTypeMappingInfo? cloneInfo = new RelationalTypeMappingInfo(
-                type: hint,
-                storeTypeName: innerStoreType,
-                storeTypeNameBase: null);
-            return byClrType.Clone(in cloneInfo, storeTypePostfix: StoreTypePostfix.None);
-        }
-
-        return withHint ?? FindMapping(innerStoreType);
+        RelationalTypeMappingInfo? cloneInfo =
+            new RelationalTypeMappingInfo(type: clrType, storeTypeName: storeType, storeTypeNameBase: null);
+        return clrTypeMapping.Clone(in cloneInfo, storeTypePostfix: StoreTypePostfix.None);
     }
 
     /// <summary>
@@ -660,7 +604,12 @@ public class ClickHouseTypeMappingSource : RelationalTypeMappingSource
     /// Nullable (<c>LowCardinality(Nullable(T))</c>) so we strip it to check the inner.
     /// </summary>
     public static bool IsNullableStoreType(string storeType)
-        => ClickHouseStoreTypeName.IsNullable(storeType);
+    {
+        while (TryUnwrapPrefix(storeType, "LowCardinality", out var inner))
+            storeType = inner;
+
+        return TryUnwrapPrefix(storeType, "Nullable", out _);
+    }
 
     private static Type? GetCollectionElementType(Type? clrType)
     {
@@ -696,14 +645,13 @@ public class ClickHouseTypeMappingSource : RelationalTypeMappingSource
             if (innerTypes is null)
                 return null;
 
-            // Dictionary<K,V> supplies the component CLR types when the model has one.
-            var dictionaryArgs = mappingInfo.ClrType is { IsGenericType: true } dictType
-                && dictType.GetGenericTypeDefinition() == typeof(Dictionary<,>)
-                    ? dictType.GetGenericArguments()
+            var componentClrTypes = mappingInfo.ClrType is { IsGenericType: true } dictionaryType
+                && dictionaryType.GetGenericTypeDefinition() == typeof(Dictionary<,>)
+                    ? dictionaryType.GetGenericArguments()
                     : null;
 
-            var keyMapping = FindComponentMapping(innerTypes[0], dictionaryArgs?[0]);
-            var valueMapping = FindComponentMapping(innerTypes[1], dictionaryArgs?[1]);
+            var keyMapping = FindComponentMapping(innerTypes[0], componentClrTypes?[0]);
+            var valueMapping = FindComponentMapping(innerTypes[1], componentClrTypes?[1]);
             if (keyMapping is null || valueMapping is null)
                 return null;
 
@@ -738,18 +686,17 @@ public class ClickHouseTypeMappingSource : RelationalTypeMappingSource
             if (innerTypes is null || innerTypes.Count == 0)
                 return null;
 
-            // A tuple CLR type supplies the component CLR types, provided the arity agrees.
-            var tupleArgs = mappingInfo.ClrType is { IsGenericType: true } tupleType
+            var componentClrTypes = mappingInfo.ClrType is { IsGenericType: true } tupleType
                 && ClassifyTupleType(tupleType).IsTuple
-                && tupleType.GetGenericArguments() is { } args
-                && args.Length == innerTypes.Count
-                    ? args
+                && tupleType.GetGenericArguments() is { } typeArguments
+                && typeArguments.Length == innerTypes.Count
+                    ? typeArguments
                     : null;
 
             var elementMappings = new List<RelationalTypeMapping>();
             for (var i = 0; i < innerTypes.Count; i++)
             {
-                var mapping = FindComponentMapping(innerTypes[i], tupleArgs?[i]);
+                var mapping = FindComponentMapping(innerTypes[i], componentClrTypes?[i]);
                 if (mapping is null)
                     return null;
                 elementMappings.Add(mapping);
@@ -911,7 +858,7 @@ public class ClickHouseTypeMappingSource : RelationalTypeMappingSource
         return new ClickHouseDecimalTypeMapping(precision, scale);
     }
 
-    private static string? ExtractTimezone(string storeTypeName)
+    internal static string? ExtractTimezone(string storeTypeName)
     {
         var match = TimezoneRegex.Match(storeTypeName);
         return match.Success ? match.Groups[1].Value : null;
@@ -940,7 +887,21 @@ public class ClickHouseTypeMappingSource : RelationalTypeMappingSource
     }
 
     private static bool TryUnwrapPrefix(string s, string prefix, out string inner)
-        => ClickHouseStoreTypeName.TryUnwrap(s, prefix, out inner);
+    {
+        inner = s = s.Trim();
+
+        // ClickHouse allows spaces before the parenthesis: "Nullable (Int32)".
+        var openParen = s.IndexOf('(');
+        if (openParen < 0
+            || !string.Equals(s[..openParen].TrimEnd(), prefix, StringComparison.OrdinalIgnoreCase)
+            || FindMatchingCloseParen(s, openParen) != s.Length - 1)
+        {
+            return false;
+        }
+
+        inner = s[(openParen + 1)..^1].Trim();
+        return true;
+    }
 
     /// <summary>
     /// Extracts the single inner type from a parameterized store type like Array(Int32).
@@ -982,28 +943,13 @@ public class ClickHouseTypeMappingSource : RelationalTypeMappingSource
         var results = new List<string>();
         var depth = 0;
         var start = 0;
-        var inQuote = false;
 
         for (var i = 0; i < input.Length; i++)
         {
             var c = input[i];
 
-            if (c == '\'')
-            {
-                // ClickHouse uses doubled '' as the in-string apostrophe escape.
-                if (inQuote && i + 1 < input.Length && input[i + 1] == '\'')
-                {
-                    i++;
-                    continue;
-                }
-
-                inQuote = !inQuote;
-                continue;
-            }
-
-            if (inQuote) continue;
-
-            if (c == '(') depth++;
+            if (c == '\'') i = FindClosingQuote(input, i);
+            else if (c == '(') depth++;
             else if (c == ')') depth--;
             else if (c == ',' && depth == 0)
             {
@@ -1022,5 +968,39 @@ public class ClickHouseTypeMappingSource : RelationalTypeMappingSource
     /// ignoring parens that appear inside single-quoted string literals.
     /// </summary>
     private static int FindMatchingCloseParen(string s, int openParenIndex)
-        => ClickHouseStoreTypeName.FindClosingParen(s, openParenIndex);
+    {
+        var depth = 0;
+        for (var i = openParenIndex; i < s.Length; i++)
+        {
+            var c = s[i];
+
+            if (c == '\'') i = FindClosingQuote(s, i);
+            else if (c == '(') depth++;
+            else if (c == ')')
+            {
+                depth--;
+                if (depth == 0)
+                    return i;
+            }
+        }
+
+        return -1;
+    }
+
+    /// <summary>
+    /// Finds the quote that closes the string literal that starts at the given index. A quote inside a
+    /// literal is <c>\'</c> or <c>''</c>. Returns the length of the string when there is no closing quote.
+    /// </summary>
+    private static int FindClosingQuote(string s, int openQuoteIndex)
+    {
+        for (var i = openQuoteIndex + 1; i < s.Length; i++)
+        {
+            if (s[i] == '\\' || s[i] == '\'' && i + 1 < s.Length && s[i + 1] == '\'')
+                i++;
+            else if (s[i] == '\'')
+                return i;
+        }
+
+        return s.Length;
+    }
 }

@@ -1,5 +1,4 @@
 using System.Collections;
-using System.Collections.Concurrent;
 using System.Runtime.CompilerServices;
 using ClickHouse.EntityFrameworkCore.Storage.Internal.Mapping;
 using Microsoft.EntityFrameworkCore.Storage;
@@ -7,49 +6,21 @@ using Microsoft.EntityFrameworkCore.Storage;
 namespace ClickHouse.EntityFrameworkCore.Storage.Internal;
 
 /// <summary>
-/// Runs <see cref="IClickHouseWriteValidatingTypeMapping"/> on a value before the bulk insert path
-/// writes it, including each component of an <c>Array</c>, <c>Map</c> or <c>Tuple</c> value.
+/// Checks the range of each <see cref="DateTimeOffset"/> that <c>SaveChanges</c> or
+/// <c>BulkInsertAsync</c> writes, also inside an <c>Array</c>, <c>Map</c> or <c>Tuple</c>. Both give the
+/// values to the driver without the type mapping, so the mapping cannot check them itself.
 /// </summary>
-/// <remarks>
-/// A composite mapping does not check its components itself, so a <c>DateTimeOffset</c> inside an
-/// <c>Array(DateTime64(9))</c> must be found here. Most columns have no part to check, so that
-/// answer is kept per mapping and such a column costs one lookup per row.
-/// </remarks>
 internal static class ClickHouseWriteValidation
 {
-    private static readonly ConcurrentDictionary<RelationalTypeMapping, bool> AppliesCache = new();
-
-    /// <summary>
-    /// Reports whether a value of <paramref name="mapping"/> has a part that must be checked before
-    /// it is written.
-    /// </summary>
-    public static bool Applies(RelationalTypeMapping mapping)
-        => AppliesCache.GetOrAdd(mapping, static m => m switch
-        {
-            IClickHouseWriteValidatingTypeMapping => true,
-            ClickHouseNullableElementMapping nullable => Applies(nullable.Inner),
-            ClickHouseArrayTypeMapping array => Applies(array.ElementMapping),
-            ClickHouseMapTypeMapping map => Applies(map.KeyMapping) || Applies(map.ValueMapping),
-            ClickHouseTupleTypeMapping tuple => tuple.ElementMappings.Any(Applies),
-            _ => false
-        });
-
-    /// <summary>
-    /// Throws when <paramref name="value"/>, or one of its components, cannot be written to the
-    /// store type of <paramref name="mapping"/>.
-    /// </summary>
-    /// <param name="mapping">The column's type mapping.</param>
-    /// <param name="value">The model value. A null value or component is not checked.</param>
-    /// <param name="columnName">The column being written, for the error message.</param>
-    public static void Validate(RelationalTypeMapping mapping, object? value, string? columnName)
+    public static void Validate(RelationalTypeMapping mapping, object? value, string columnName)
     {
-        if (value is null or DBNull)
+        if (!NeedsCheck(mapping))
             return;
 
         switch (mapping)
         {
-            case IClickHouseWriteValidatingTypeMapping validating:
-                validating.ValidateWriteValue(value, columnName);
+            case ClickHouseDateTimeOffsetTypeMapping dateTimeOffsetMapping when value is DateTimeOffset dateTimeOffset:
+                dateTimeOffsetMapping.CheckRange(dateTimeOffset, columnName);
                 break;
 
             case ClickHouseNullableElementMapping nullable:
@@ -69,10 +40,14 @@ internal static class ClickHouseWriteValidation
                 }
                 break;
 
-            case ClickHouseTupleTypeMapping tuple when value is ITuple components:
-                for (var i = 0; i < components.Length && i < tuple.ElementMappings.Count; i++)
-                    Validate(tuple.ElementMappings[i], components[i], columnName);
+            case ClickHouseTupleTypeMapping tuple when value is ITuple items:
+                for (var i = 0; i < items.Length; i++)
+                    Validate(tuple.ElementMappings[i], items[i], columnName);
                 break;
         }
     }
+
+    private static bool NeedsCheck(RelationalTypeMapping mapping)
+        => mapping is ClickHouseDateTimeOffsetTypeMapping { HoldsAllValues: false }
+           || ClickHouseComponentConversion.GetComponents(mapping).Any(NeedsCheck);
 }

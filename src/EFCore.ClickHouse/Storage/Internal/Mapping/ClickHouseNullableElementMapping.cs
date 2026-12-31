@@ -15,14 +15,10 @@ namespace ClickHouse.EntityFrameworkCore.Storage.Internal.Mapping;
 /// so <see cref="ClickHouseTypeMappingSource"/>'s <c>FindMapping</c> strips
 /// <c>Nullable(...)</c> wrappers in <c>ParseStoreTypeName</c> and returns the unwrapped scalar
 /// mapping. That convention works for scalar columns but breaks composites: an
-/// <c>Array(Nullable(Int32))</c> property is <c>int?[]</c> at the CLR level, so the composite must
-/// take element nullability from the element mapping's <see cref="RelationalTypeMapping.ClrType"/>.
-/// <para>
-/// For a primitive collection, EF Core does model this on
-/// <see cref="Microsoft.EntityFrameworkCore.Metadata.IReadOnlyElementType.IsNullable"/>, and the
-/// resolver should prefer that channel. It has no equivalent for a <c>Map</c> value or a single
-/// <c>Tuple</c> position, so this wrapper stays necessary for those.
-/// </para>
+/// <c>Array(Nullable(Int32))</c> property is <c>int?[]</c> at the CLR level, and there is no
+/// per-element <c>IsNullable</c> annotation channel for the composite to consult. The only
+/// way to surface element-level nullability is through the element mapping's
+/// <see cref="RelationalTypeMapping.ClrType"/>.
 /// </para>
 /// <para>
 /// This wrapper exists for that single purpose: report <c>Nullable&lt;T&gt;</c> as the CLR
@@ -37,28 +33,14 @@ public sealed class ClickHouseNullableElementMapping : RelationalTypeMapping
     public RelationalTypeMapping Inner { get; }
 
     /// <summary>
-    /// The CLR type a composite should give this component: <c>Nullable&lt;T&gt;</c>.
+    /// The CLR type that a component with this mapping has in a composite. For a nullable element with a
+    /// value converter, such as an enum, this is not <see cref="RelationalTypeMapping.ClrType"/>: EF Core
+    /// takes that type from the converter, which has the type <c>T</c> and not <c>Nullable&lt;T&gt;</c>.
     /// </summary>
-    /// <remarks>
-    /// <see cref="RelationalTypeMapping.ClrType"/> cannot be trusted for this. When the inner
-    /// mapping carries a <see cref="Microsoft.EntityFrameworkCore.Storage.ValueConversion.ValueConverter"/>
-    /// — an <c>Enum8</c> component does — EF Core takes the mapping's CLR type from the converter's
-    /// model type, which is the non-nullable <c>T</c>, and the <c>Nullable&lt;T&gt;</c> asked for in
-    /// the constructor is discarded. A composite built from <c>ClrType</c> alone would then be
-    /// <c>T[]</c> where the property is <c>T?[]</c>, and the query would fail to compile.
-    /// </remarks>
-    public Type NullableClrType
-        => Nullable.GetUnderlyingType(ClrType) is not null
-            ? ClrType
-            : typeof(Nullable<>).MakeGenericType(ClrType);
-
-    /// <summary>
-    /// The CLR type <paramref name="mapping"/> contributes as a component of a composite. Prefer
-    /// this over <see cref="RelationalTypeMapping.ClrType"/> wherever an <c>Array</c>, <c>Map</c>,
-    /// <c>Tuple</c> or <c>Variant</c> builds its own CLR type from its components.
-    /// </summary>
-    public static Type ComponentClrType(RelationalTypeMapping mapping)
-        => mapping is ClickHouseNullableElementMapping wrapper ? wrapper.NullableClrType : mapping.ClrType;
+    internal static Type ComponentClrType(RelationalTypeMapping mapping)
+        => mapping is ClickHouseNullableElementMapping && Nullable.GetUnderlyingType(mapping.ClrType) is null
+            ? typeof(Nullable<>).MakeGenericType(mapping.ClrType)
+            : mapping.ClrType;
 
     public ClickHouseNullableElementMapping(RelationalTypeMapping inner)
         : base(BuildParameters(inner))

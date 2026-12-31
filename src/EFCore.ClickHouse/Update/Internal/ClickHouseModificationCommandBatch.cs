@@ -102,21 +102,11 @@ public class ClickHouseModificationCommandBatch : ModificationCommandBatch
                 var row = new object[writeColumns.Count];
                 for (var i = 0; i < writeColumns.Count; i++)
                 {
-                    var modification = writeColumns[i];
-                    var value = modification.Value;
+                    var column = writeColumns[i];
+                    if (column.TypeMapping is { } mapping)
+                        ClickHouseWriteValidation.Validate(mapping, column.Value, column.ColumnName);
 
-                    // This path gives the driver the model value directly, so a mapping cannot guard
-                    // its own writes. Ask the ones whose store type has a narrower range than the CLR
-                    // type, also inside a composite, or the value would wrap and the row would read
-                    // back wrong.
-                    if (value is not null
-                        && modification.TypeMapping is { } mapping
-                        && ClickHouseWriteValidation.Applies(mapping))
-                    {
-                        ClickHouseWriteValidation.Validate(mapping, value, modification.ColumnName);
-                    }
-
-                    row[i] = value ?? DBNull.Value;
+                    row[i] = column.Value ?? DBNull.Value;
                 }
                 return row;
             });

@@ -1,5 +1,7 @@
 using ClickHouse.EntityFrameworkCore.Extensions;
 using ClickHouse.EntityFrameworkCore.Metadata.Internal;
+using ClickHouse.EntityFrameworkCore.Storage.Internal;
+using ClickHouse.EntityFrameworkCore.Storage.Internal.Mapping;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.EntityFrameworkCore.Infrastructure;
@@ -24,6 +26,46 @@ public class ClickHouseModelValidator : RelationalModelValidator
 
         ValidateNoForeignKeys(model, logger);
         ValidateEngineConfiguration(model, logger);
+        ValidateDateTimeOffsetTimezones(model);
+    }
+
+    /// <summary>
+    /// Refuses a <see cref="DateTimeOffset"/> in a column whose timezone does not always have the offset
+    /// zero, also inside an <c>Array</c>, <c>Map</c> or <c>Tuple</c>. For such a column, the driver returns
+    /// a local time without its offset, so the provider cannot always find the instant.
+    /// </summary>
+    private static void ValidateDateTimeOffsetTimezones(IModel model)
+    {
+        foreach (var entityType in model.GetEntityTypes())
+        {
+            foreach (var property in entityType.GetFlattenedProperties())
+            {
+                if (property.FindTypeMapping() is not RelationalTypeMapping mapping
+                    || FindUnsupportedTimezone(mapping) is not { } timezone)
+                {
+                    continue;
+                }
+
+                throw new InvalidOperationException(
+                    $"The property '{property.DeclaringType.DisplayName()}.{property.Name}' contains a " +
+                    $"DateTimeOffset, but its column type '{mapping.StoreType}' has the timezone '{timezone}'. " +
+                    "The provider supports DateTimeOffset only in a column with the timezone 'UTC' or without a " +
+                    "timezone. Change the timezone of the column to 'UTC', or map the property as DateTime.");
+            }
+        }
+    }
+
+    private static string? FindUnsupportedTimezone(RelationalTypeMapping mapping)
+    {
+        if (mapping is ClickHouseDateTimeOffsetTypeMapping)
+        {
+            var timezone = ClickHouseTypeMappingSource.ExtractTimezone(mapping.StoreType);
+            return timezone is null or "UTC" or "Fixed/UTC+00:00:00" ? null : timezone;
+        }
+
+        return ClickHouseComponentConversion.GetComponents(mapping)
+            .Select(FindUnsupportedTimezone)
+            .FirstOrDefault(timezone => timezone is not null);
     }
 
     private static void ValidateNoForeignKeys(

@@ -48,7 +48,9 @@ public static class ClickHouseBulkInsertExtensions
             var row = new object[accessors.Count];
             for (var i = 0; i < accessors.Count; i++)
             {
-                row[i] = accessors[i].GetClrValue(entity) ?? DBNull.Value;
+                var value = accessors[i].GetClrValue(entity);
+                ClickHouseWriteValidation.Validate(properties[i].GetRelationalTypeMapping(), value, columns[i]);
+                row[i] = value ?? DBNull.Value;
             }
             return row;
         });

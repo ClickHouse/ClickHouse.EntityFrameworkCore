@@ -241,11 +241,36 @@ public class ClickHouseQuerySqlGenerator : QuerySqlGenerator
                 sqlParameterExpression.IsNullable);
         }
 
-        var storeType = sqlParameterExpression.TypeMapping!.StoreType;
+        var storeType = GetParameterStoreType(sqlParameterExpression.TypeMapping!);
         var helper = (ClickHouseSqlGenerationHelper)Dependencies.SqlGenerationHelper;
         Sql.Append(helper.GenerateParameterName(parameterName, storeType));
 
         return sqlParameterExpression;
+    }
+
+    /// <summary>
+    /// The type of a query parameter. It is the store type of the mapping, but a
+    /// <see cref="DateTimeOffset"/> always has the timezone <c>'UTC'</c>, also inside an <c>Array</c>,
+    /// <c>Map</c> or <c>Tuple</c>. See <see cref="ClickHouseDateTimeOffsetTypeMapping.ParameterStoreType"/>.
+    /// </summary>
+    private static string GetParameterStoreType(RelationalTypeMapping mapping)
+    {
+        if (mapping is ClickHouseDateTimeOffsetTypeMapping dateTimeOffsetMapping)
+            return dateTimeOffsetMapping.ParameterStoreType;
+
+        var components = ClickHouseComponentConversion.GetComponents(mapping);
+        var componentTypes = components.Select(GetParameterStoreType).ToList();
+        if (componentTypes.SequenceEqual(components.Select(c => c.StoreType)))
+            return mapping.StoreType;
+
+        var arguments = string.Join(", ", componentTypes);
+        return mapping switch
+        {
+            ClickHouseArrayTypeMapping => $"Array({arguments})",
+            ClickHouseMapTypeMapping => $"Map({arguments})",
+            ClickHouseTupleTypeMapping => $"Tuple({arguments})",
+            _ => ClickHouseTypeMappingSource.IsNullableStoreType(arguments) ? arguments : $"Nullable({arguments})"
+        };
     }
 
     /// <summary>

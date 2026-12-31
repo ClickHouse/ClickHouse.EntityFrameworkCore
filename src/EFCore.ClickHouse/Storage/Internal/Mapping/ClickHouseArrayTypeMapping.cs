@@ -85,46 +85,30 @@ public class ClickHouseArrayTypeMapping : RelationalTypeMapping
         // the provider type (T[]). EF Core applies the converter afterward.
         var targetType = Converter?.ProviderClrType ?? ClrType;
 
-        // An element whose CLR type differs from what the driver produces (DateTimeOffset and
-        // DateOnly both arrive as DateTime) needs the array rebuilt element by element. Casting
-        // the whole array would throw InvalidCastException. Otherwise cast directly, which is
-        // both correct and cheaper.
         if (!ClickHouseComponentConversion.NeedsConversion(ElementMapping))
             return Expression.Convert(expression, targetType);
 
-        var elementType = ClickHouseNullableElementMapping.ComponentClrType(ElementMapping);
-        Expression converted = Expression.Call(
+        var elementType = targetType.GetElementType()!;
+        return Expression.Call(
             ConvertArrayMethod.MakeGenericMethod(elementType),
             expression,
-            ClickHouseComponentConversion.CreateConverter(ElementMapping, elementType),
-            Expression.Constant(ClickHouseComponentConversion.CanPassThrough(ElementMapping)));
-
-        return converted.Type == targetType ? converted : Expression.Convert(converted, targetType);
+            Expression.Constant(ClickHouseComponentConversion.CompileConverter(ElementMapping, elementType)),
+            Expression.Constant(ClickHouseComponentConversion.CanKeepTypedValue(ElementMapping)));
     }
 
-    /// <summary>
-    /// Rebuilds the driver's array as <c>TElement[]</c>, converting each element. Nested composites
-    /// compose through this: an <c>Array(Array(DateTime64))</c> element mapping is itself a
-    /// <see cref="ClickHouseArrayTypeMapping"/>, so its own conversion runs per element.
-    /// </summary>
     private static TElement[] ConvertArray<TElement>(
         object value,
         Func<object, TElement> convertElement,
-        bool canPassThrough)
+        bool canKeepTypedValue)
     {
-        // The driver often already produces the target type, for example Array(Int32) -> int[].
-        // See ClickHouseComponentConversion.CanPassThrough for when that proves there is no work
-        // left to do.
-        if (canPassThrough && value is TElement[] alreadyTyped)
-            return alreadyTyped;
+        // Not `value is TElement[]`: the runtime also accepts uint[] as int[].
+        if (canKeepTypedValue && value.GetType() == typeof(TElement[]))
+            return (TElement[])value;
 
         var source = (Array)value;
         var result = new TElement[source.Length];
         for (var i = 0; i < source.Length; i++)
-        {
-            var element = source.GetValue(i);
-            result[i] = element is null or DBNull ? default! : convertElement(element);
-        }
+            result[i] = ClickHouseComponentConversion.Convert(source.GetValue(i), convertElement);
 
         return result;
     }

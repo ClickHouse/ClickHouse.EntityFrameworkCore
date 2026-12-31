@@ -22,7 +22,7 @@ public class ClickHouseSqlNullabilityProcessor : SqlNullabilityProcessor
         typeof(int), typeof(uint), typeof(long), typeof(ulong),
         typeof(float), typeof(double), typeof(decimal),
         typeof(bool), typeof(string), typeof(Guid),
-        typeof(DateTime), typeof(DateOnly),
+        typeof(DateTime), typeof(DateTimeOffset), typeof(DateOnly),
         typeof(System.Numerics.BigInteger), typeof(System.Net.IPAddress),
     ];
 
