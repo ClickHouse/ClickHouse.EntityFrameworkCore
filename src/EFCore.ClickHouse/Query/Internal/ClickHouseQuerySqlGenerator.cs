@@ -13,6 +13,7 @@ namespace ClickHouse.EntityFrameworkCore.Query.Internal;
 public class ClickHouseQuerySqlGenerator : QuerySqlGenerator
 {
     private int _selectDepth;
+    private readonly HashSet<string> _parameterNames = [];
 
     public ClickHouseQuerySqlGenerator(QuerySqlGeneratorDependencies dependencies)
         : base(dependencies)
@@ -139,6 +140,25 @@ public class ClickHouseQuerySqlGenerator : QuerySqlGenerator
         || string.Equals(name, "SUM", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
+    /// Writes an IN expression with a values parameter as <c>item IN {p:Array(T)}</c>: one array
+    /// parameter for the whole collection. <see cref="ClickHouseSqlNullabilityProcessor"/> keeps the values
+    /// parameter only for this translation; in other cases it expands the parameter, and the base
+    /// implementation writes the list.
+    /// </summary>
+    protected override void GenerateIn(InExpression inExpression, bool negated)
+    {
+        if (inExpression.ValuesParameter is { } valuesParameter)
+        {
+            Visit(inExpression.Item);
+            Sql.Append(negated ? " NOT IN " : " IN ");
+            Visit(valuesParameter);
+            return;
+        }
+
+        base.GenerateIn(inExpression, negated);
+    }
+
+    /// <summary>
     /// ClickHouse requires explicit ALL or DISTINCT for UNION
     /// (<c>union_default_mode</c> is empty by default, rejecting bare <c>UNION</c>).
     /// Always emit an explicit modifier for all set operations.
@@ -191,12 +211,14 @@ public class ClickHouseQuerySqlGenerator : QuerySqlGenerator
 
     protected override Expression VisitSqlParameter(SqlParameterExpression sqlParameterExpression)
     {
+        // EF Core gives a parameter that it uses with two type mappings a second Name (for example `ids0`),
+        // with the same InvariantName. The InvariantName selects the value, and the Name is the name in the SQL.
         var parameterName = sqlParameterExpression.Name;
 
-        if (Sql.Parameters.All(p => p.InvariantName != parameterName))
+        if (_parameterNames.Add(parameterName))
         {
             Sql.AddParameter(
-                parameterName,
+                sqlParameterExpression.InvariantName,
                 Dependencies.SqlGenerationHelper.GenerateParameterName(parameterName),
                 sqlParameterExpression.TypeMapping!,
                 sqlParameterExpression.IsNullable);

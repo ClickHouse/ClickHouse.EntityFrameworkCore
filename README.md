@@ -80,6 +80,8 @@ public class PageView
 | **Geographic** | `Point`, `Ring`, `LineString`, `Polygon`, `MultiLineString`, `MultiPolygon`, `Geometry` | `Tuple<double,double>` and arrays thereof; `object` for Geometry |
 | **Wrappers** | `Nullable(T)`, `LowCardinality(T)` | Unwrapped automatically |
 
+Without `HasColumnType`, a nullable scalar value type inside an array, a `Dictionary` value or a tuple item maps to `Nullable(T)`: `int?[]` and `List<int?>` map to `Array(Nullable(Int32))`, `Dictionary<string, int?>` maps to `Map(String, Nullable(Int32))`, and `(int?, string)` maps to `Tuple(Nullable(Int32), String)`. A `Dictionary` key and a nullable tuple such as `(int, int)?` do not get `Nullable`, because ClickHouse does not allow a Nullable Map key or `Nullable(Tuple(...))`.
+
 ## Current Status
 
 This provider is in active development. It supports **LINQ queries**, **inserts**, **table engine configuration**, and **migrations** — you can define ClickHouse tables with engine-specific settings, create them via `dotnet ef migrations` or `EnsureCreated`, query with LINQ, and write data via `SaveChanges`.
@@ -88,13 +90,15 @@ This provider is in active development. It supports **LINQ queries**, **inserts*
 
 `Where`, `OrderBy`, `Take`, `Skip`, `Select`, `First`, `Single`, `Any`, `Count`, `Distinct`, `AsNoTracking`
 
+`Contains` over a captured collection (`Where(x => ids.Contains(x.Id))`) sends the whole collection as one `Array(T)` parameter: ``x.Id IN {ids:Array(Int64)}``. With one parameter for each element, ClickHouse refuses a request with more than 1,000 fields (`http_max_fields`), so a list of about 1,000 values fails. The array has the store type of the column. Any `IEnumerable<T>` works, and a null collection matches no rows, as in EF Core. The provider sends one parameter for each element for a nullable column, for an element type with a value converter (for example an enum), and for element types that the driver does not format inside an array, such as `TimeSpan`. To get one parameter for each element, use `EF.MultipleParameters(ids)` for one query or `UseParameterizedCollectionMode(ParameterTranslationMode.MultipleParameters)` for all queries; `EF.Constant(ids)` writes the values into the SQL. One parameter value can have at most `http_max_field_value_size` bytes (128 KiB by default), and the driver sends parameters URL-encoded in the URL, so a comma counts as 3 bytes. That is about 10,000 `Int64` values of 10 digits, 5,900 of 19 digits, or 2,900 GUIDs. A longer list fails with `HTML Form Exception: Field value too long`. To raise the limit, set `http_max_field_value_size` in the `default` profile of the server configuration and restart the server; the setting has no effect in the connection string. Add `UseFormDataParameters=true` to the connection string too, so that the driver sends the parameters in the request body: in the URL, `http_max_uri_size` (1 MiB by default) also applies.
+
 ### Joins
 
 `Join` (INNER JOIN), `GroupJoin` + `SelectMany` + `DefaultIfEmpty` (LEFT JOIN), `SelectMany` (CROSS JOIN), and self-joins. Joining a local sequence (`int[]`, `string[]`, `byte[]`) also works, as does `Contains` against a local collection (`T[]`, `List<T>`, and the `ICollection`/`IList`/`IReadOnlyList` interfaces), which becomes an `IN` predicate.
 
 `Include` / `ThenInclude` load reference and collection navigations, over more than one level.
 
-ClickHouse returns column defaults (`0`, `""`) instead of `NULL` for unmatched LEFT JOIN rows unless `join_use_nulls=1` is set. The provider adds this setting to the connection automatically so LEFT JOIN gives the .NET semantics you expect. To opt out, use `DisableJoinNullSemantics()`:
+ClickHouse returns column defaults (`0`, `""`) instead of `NULL` for unmatched LEFT JOIN rows unless `join_use_nulls=1` is set. The provider adds this setting to each statement that it sends, so LEFT JOIN gives the .NET semantics you expect. It does not change the settings of a `ClickHouseConnection` or `ClickHouseDataSource` that you give to `UseClickHouse`, so a command that you create yourself on that connection does not get the setting. If the connection settings already set `join_use_nulls`, the provider keeps that value. To opt out, use `DisableJoinNullSemantics()`:
 
 ```csharp
 optionsBuilder.UseClickHouse("Host=localhost", o => o.DisableJoinNullSemantics());
@@ -145,7 +149,7 @@ var buckets = await ctx.Events
 
 Input and return types follow ClickHouse. The calendar buckets (`ToStartOfYear`/`Quarter`/`Month`/`Week`) return `Date`; `ToStartOfDay` and the hour/minute buckets return `DateTime`; `ToStartOfSecond` returns `DateTime64`. They all accept `DateTime` and `DateTime64` columns, and the plain truncation functions also accept `DateOnly` (Date/Date32). `ToStartOfInterval` is the exception: older ClickHouse rejects a `DateOnly` (Date/Date32) source with `Illegal type Date32 of 1st argument` while recent versions accept it. Prefer a `DateTime`/`DateTime64` column for interval bucketing.
 
-> **Date range:** those default result types (`Date`, `DateTime`) only span 1970–2149/2106, so ClickHouse **narrows values outside that window** — a pre-1970 date is clamped to the epoch (calendar buckets) or wraps around (sub-day/interval buckets). To preserve the full range, enable [`enable_extended_results_for_datetime_functions`](https://clickhouse.com/docs/operations/settings/settings#enable_extended_results_for_datetime_functions) for your session — e.g. add `set_enable_extended_results_for_datetime_functions=1` to the connection string — which makes ClickHouse return `Date32`/`DateTime64` instead.
+> **Date range:** those default result types (`Date`, `DateTime`) only span 1970–2149/2106, so ClickHouse **narrows values outside that window** — a pre-1970 date is clamped to the epoch (calendar buckets) or wraps around (sub-day/interval buckets). From ClickHouse 26.11, `ToStartOfInterval` on a `DateTime64` column returns `DateTime64` and keeps the value. To preserve the full range, enable [`enable_extended_results_for_datetime_functions`](https://clickhouse.com/docs/operations/settings/settings#enable_extended_results_for_datetime_functions) for your session — e.g. add `set_enable_extended_results_for_datetime_functions=1` to the connection string — which makes ClickHouse return `Date32`/`DateTime64` instead.
 
 `ToStartOfWeek` defaults to ClickHouse week mode `0` (Sunday-based); pass a `mode` to change it.
 
@@ -300,6 +304,66 @@ modelBuilder.Entity<SensorReading>(b =>
 
 **Default behavior:** If no engine is configured, the provider defaults to `MergeTree` with the EF primary key as `ORDER BY`.
 
+### Replication and Clusters
+
+Each MergeTree family engine builder has `.WithReplication()`. It changes the engine to its Replicated variant, for example `ReplacingMergeTree` to `ReplicatedReplacingMergeTree`. Rows that you write to one replica are then copied to the other replicas of the shard.
+
+```csharp
+modelBuilder.Entity<SensorReading>(b =>
+{
+    b.ToTable("sensor_readings", t => t
+        .HasReplacingMergeTreeEngine("Version")
+        .WithOrderBy("Id")
+        .WithReplication());
+});
+```
+
+- `.WithReplication()` gives ``ReplicatedReplacingMergeTree(`Version`)``. ClickHouse then uses the server settings `default_replica_path` (by default `/clickhouse/tables/{uuid}/{shard}`) and `default_replica_name` (by default `{replica}`). ClickHouse accepts `{uuid}` only in an `ON CLUSTER` query or in a database with the `Replicated` engine. Thus, with the default settings, use `.WithReplication()` without arguments only together with `UseCluster` (see below) or in a `Replicated` database.
+- `.WithReplication("/clickhouse/tables/{shard}/{database}/{table}", "{replica}")` gives ``ReplicatedReplacingMergeTree('/clickhouse/tables/{shard}/{database}/{table}', '{replica}', `Version`)``. Set both values or neither.
+
+If you drop a table and then create it again with the same fixed path, the create fails with `REPLICA_ALREADY_EXISTS` until ClickHouse removes the old replica. By default, ClickHouse waits 8 minutes (`database_atomic_delay_before_drop_table_sec`) before it removes it. A path with `{uuid}` does not have this problem.
+
+A Replicated table ignores an insert that has the same rows as a recent insert into the table (`replicated_deduplication_window`, by default the last 10,000 inserts). Thus, if two `SaveChanges` calls insert the same rows, the table keeps only the rows of the first call. A plain MergeTree table keeps both. To keep both in a Replicated table, add `.WithSetting("replicated_deduplication_window", "0")`.
+
+A Replicated engine copies rows, but it does not create the table on the other replicas. Each statement that creates, changes or drops a table must run on all hosts. There are two ways to do this:
+
+- **`ON CLUSTER`.** Use `UseCluster`. The provider then adds `ON CLUSTER` to the DDL that migrations, `EnsureCreated()` and `EnsureDeleted()` generate: `CREATE`/`DROP DATABASE`, `CREATE`/`DROP`/`RENAME TABLE`, and each `ALTER TABLE` (columns, data-skipping indices and check constraints).
+
+  ```csharp
+  optionsBuilder.UseClickHouse(connectionString, o => o.UseCluster("my_cluster"));
+  ```
+
+  The cluster must be in the `remote_servers` server setting. You can also use a macro, for example `UseCluster("{cluster}")`. If a host is not available, ClickHouse waits up to `distributed_ddl_task_timeout` (180 seconds by default) and the migration then fails.
+- **A database with the `Replicated` engine.** ClickHouse replicates the DDL itself and refuses `ON CLUSTER`, so do not use `UseCluster`. Use `UseReplicatedMigrationsHistoryTable()` instead. In such a database, ClickHouse also refuses an explicit path and replica name, so use `.WithReplication()` without arguments.
+
+The provider writes the applied migrations to the `__EFMigrationsHistory` table. By default, this table is a `MergeTree` table on the server of the connection, so each host has its own history. The two options change this:
+
+- With `UseCluster`, the history table is `ReplicatedMergeTree('/clickhouse/tables/{uuid}', '{shard}-{replica}')`. Its path has no `{shard}`, so all hosts of all shards share one history.
+- With `UseReplicatedMigrationsHistoryTable()`, the history table is `ReplicatedMergeTree()` with the server default path and replica name. In a `Replicated` database, ClickHouse refuses a replicated table that the shards share, so each shard has its own history. If the database has more than one shard, run the migrations through the hosts of one shard only. Through a host of another shard, the applied migrations look pending, and the provider tries to apply them again.
+
+In both cases, the provider turns off insert deduplication for the history table, so a migration that you revert and apply again gets its history row back. A host sees a migration as applied when the history row has replicated to it. The provider has no migration lock, so run the migrations from one place at a time.
+
+The options change only how the provider creates the history table. If the table already exists, the provider uses it as it is. To change an existing `MergeTree` history table to a replicated one before you add `UseCluster`, run these statements in the database, on the host that has the full history:
+
+```sql
+CREATE TABLE `__EFMigrationsHistory_new` ON CLUSTER 'my_cluster'
+(
+    `MigrationId` String,
+    `ProductVersion` String
+)
+ENGINE = ReplicatedMergeTree('/clickhouse/tables/{uuid}', '{shard}-{replica}')
+ORDER BY (`MigrationId`)
+SETTINGS replicated_deduplication_window = 0, replicated_deduplication_window_for_async_inserts = 0;
+
+INSERT INTO `__EFMigrationsHistory_new` SELECT `MigrationId`, `ProductVersion` FROM `__EFMigrationsHistory`;
+DROP TABLE IF EXISTS `__EFMigrationsHistory` ON CLUSTER 'my_cluster';
+RENAME TABLE `__EFMigrationsHistory_new` TO `__EFMigrationsHistory` ON CLUSTER 'my_cluster';
+```
+
+To use other settings for the history table, derive from `ClickHouseHistoryRepository`, override `ConfigureTable`, and register your class with `ReplaceService<IHistoryRepository, YourHistoryRepository>()`.
+
+The provider does not create `Distributed` tables. On ClickHouse Cloud you do not need these settings: ClickHouse Cloud replicates DDL itself and stores MergeTree family tables as `SharedMergeTree`.
+
 ### Migrations
 
 The provider supports `dotnet ef migrations` for creating and applying migrations:
@@ -312,13 +376,14 @@ dotnet ef database update
 `EnsureCreated()` / `EnsureDeleted()` also work for quick setup without migrations.
 
 **Supported migration operations:**
-- CREATE TABLE with full ENGINE clause (all engine types, ORDER BY, PARTITION BY, PRIMARY KEY, SAMPLE BY, TTL, SETTINGS, codecs, comments, data-skipping indices)
+- CREATE TABLE with full ENGINE clause (all engine types and their Replicated variants, ORDER BY, PARTITION BY, PRIMARY KEY, SAMPLE BY, TTL, SETTINGS, codecs, comments, data-skipping indices)
 - ADD COLUMN, DROP COLUMN, MODIFY COLUMN, RENAME COLUMN, RENAME TABLE
 - DROP TABLE, CREATE/DROP INDEX (data-skipping)
 - Custom `ClickHouseCreateDatabaseOperation` / `ClickHouseDropDatabaseOperation`
+- `ON CLUSTER` on all of the above and on check constraints with `UseCluster` (see [Replication and Clusters](#replication-and-clusters))
 
 **ClickHouse limitations reflected in migrations:**
-- ALTER TABLE cannot change engine, ORDER BY, PARTITION BY, or other structural metadata — the provider throws `NotSupportedException` with a clear message
+- ALTER TABLE cannot change engine, replication, ORDER BY, PARTITION BY, or other structural metadata. The provider throws `NotSupportedException` with a clear message
 - Foreign keys, unique constraints, and sequences throw `NotSupportedException`
 - Primary key add/drop is a no-op (ClickHouse PK is structural, not a constraint)
 - Idempotent scripts (`--idempotent`) are not supported (ClickHouse has no conditional SQL blocks)
